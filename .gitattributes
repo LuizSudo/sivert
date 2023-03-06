@@ -1,0 +1,18 @@
+# Sivert - Normalização de line endings
+# Todos os arquivos de texto usam LF (padrão cross-platform)
+
+* text=auto eol=lf
+
+# Arquivos específicos que devem permanecer como estão (binários)
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.db binary
+*.idx binary

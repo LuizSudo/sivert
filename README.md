@@ -1,0 +1,210 @@
+# Sivert Programming Language
+
+<div align="center">
+
+**A modern systems programming language that combines performance, safety, and expressiveness**
+
+[![Build Status](https://github.com/sivert-lang/sivert/workflows/CI/badge.svg)](https://github.com/sivert-lang/sivert/actions)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](https://github.com/sivert-lang/sivert/releases)
+</div>
+
+## Project Status
+
+**Version**: 0.1.0
+**Status**: Active development  
+**Note**: The compiler core is usable, but the ecosystem (stdlib, tools, tests) is still evolving. APIs and language syntax may change.
+
+### Implemented Components
+
+- **Lexer** — UTF-8 tokenization, string interpolation, regex literals
+- **Parser** — Recursive descent parser with support for pattern matching and generics
+- **AST** — Complete AST node hierarchy with visitor support
+- **Type System** — Type inference/checking, primitives, generics, optional/union types
+- **Memory Analysis** — Ownership analysis, lifetime tracking, borrow checking
+- **Semantic Analysis** — Symbol table, type checking, structured error reporting
+- **LLVM Codegen** — IR generation, optimization, object emission
+- **Runtime** — Memory pool, GC fallback, reference counting
+- **CLI** — Multiple output formats and compilation modes
+
+### In Development
+
+- Standard library (`stdlib/`)
+- Tests (unit + integration)
+- Developer tools (formatter, debugger, package manager)
+- Async/await runtime
+- JIT improvements
+- Full documentation
+
+## Requirements
+
+- **C++23** compatible compiler (MSVC 2019+, GCC 10+, Clang 11+)
+- **CMake** 3.20+
+- **LLVM** 21+ (development headers required)
+- **Windows 10/11** (Linux/macOS supported, but may be less tested)
+
+## Quick Start
+
+### Windows (Visual Studio presets)
+
+1. Install LLVM 21+ and ensure `LLVM_DIR` points to LLVM's CMake package folder.
+2. Configure and build using CMake presets:
+
+```powershell
+git clone https://github.com/sivert-lang/sivert.git
+cd sivert
+
+# Configure
+cmake --preset windows-x64-release
+
+# Build
+cmake --build --preset windows-x64-release
+
+# Run
+.\build-windows-x64-release\Release\sivert.exe --version
+```
+
+### LLVM setup (Windows)
+
+- Download official LLVM builds:
+
+```
+https://github.com/llvm/llvm-project/releases
+```
+
+- Add LLVM to your `PATH` (example):
+
+```
+C:\llvm\bin
+```
+
+- Set `LLVM_DIR` (example):
+
+```
+set LLVM_DIR=C:\llvm\lib\cmake\llvm
+```
+
+## Build Options
+
+```bash
+# Enable tests
+cmake -DSIVERT_BUILD_TESTS=ON ..
+
+# Build with sanitizers (development)
+cmake -DSIVERT_ENABLE_ASAN=ON -DSIVERT_ENABLE_UBSAN=ON ..
+
+# Enable Link-Time Optimization
+cmake -DSIVERT_ENABLE_LTO=ON ..
+```
+
+## Basic Usage
+
+```bash
+# Compile a Sivert source file
+sivert program.sv -o program
+
+# With optimizations
+sivert program.sv -O2 -o program
+
+# Only run analysis (no code generation)
+sivert program.sv --check-only
+```
+
+## Sivert Language Example
+
+```sivert
+// Hello World
+function main() -> int {
+    println("Hello, Sivert!")
+    return 0
+}
+
+// Automatic ownership
+function process_data() {
+    let data = create_array(1000)  // 'data' owns the array
+    transform(data)                 // ownership is transferred
+    // 'data' is automatically released
+}
+
+// Pattern matching
+function classify(value: int) -> string {
+    match value {
+        0 => "zero",
+        1..10 => "small",
+        11..100 => "medium",
+        _ => "large"
+    }
+}
+
+// Generics with constraints
+function find_max<T>(items: T[]) -> T? where T: Comparable {
+    if items.is_empty() {
+        return None
+    }
+    
+    let mut max = items[0]
+    for item in items {
+        if item > max {
+            max = item
+        }
+    }
+    return Some(max)
+}
+```
+
+## Repository Layout
+
+```
+sivert/
+├── src/
+│   ├── lexer/          # Lexical analysis
+│   ├── parser/         # Parsing + AST
+│   ├── semantic/       # Semantic analysis + type system
+│   ├── memory/         # Ownership, lifetime, borrow checking
+│   ├── codegen/        # LLVM code generation + JIT
+│   ├── runtime/        # Runtime system + GC
+│   ├── utils/          # Logging, file utils, diagnostics
+│   └── cli/            # Command-line interface
+├── include/            # Public headers
+├── stdlib/             # Standard library (.sv files)
+├── tests/              # Unit + integration tests
+├── tools/              # sivfmt, sivdb, sivpm
+└── docs/               # Documentation
+```
+
+## Key Features
+
+### Memory Safety (without mandatory GC)
+
+- Rust-style ownership analysis
+- Automatic lifetime tracking
+- Compile-time borrow checking
+- Zero-cost abstractions
+
+### Advanced Type System
+
+- Type inference
+- Generics with constraints
+- Union and optional types
+- Type qualifiers (`const`, `mut`)
+
+### Performance
+
+- AOT compilation via LLVM
+- Optional JIT for hot paths
+- Profile-guided optimization (planned)
+- Link-time optimization (LTO)
+
+### Modern, hybrid syntax
+
+Inspired by:
+
+- TypeScript
+- C++
+- Python
+- Ruby
+- Rust
+
+## License
+
+Sivert is licensed under the [MIT License](LICENSE).

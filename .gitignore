@@ -1,0 +1,92 @@
+# =============================================================================
+# Sivert - Build Artifacts
+# =============================================================================
+
+# Binários compilados
+/sivert
+/sivlsp
+/sivfmt
+/sivpm
+/sivdb
+/hello_world
+/*.exe
+/*.out
+
+# Objetos e bibliotecas
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dylib
+*.dll
+*.lib
+
+# Diretórios de build
+/build/
+/out/
+/cmake-build-*/
+/.vs/
+/x64/
+/Debug/
+/Release/
+/RelWithDebInfo/
+/MinSizeRel/
+
+# Artefatos de teste (binários/outputs temporários)
+/test-bin/
+/test-*
+/Testing/
+# Mantém o código-fonte de testes versionado
+!tests/
+!tests/**
+
+# Cobertura
+*.gcda
+*.gcno
+*.gcov
+/coverage/
+/lcov*/
+
+# =============================================================================
+# Sivert - Compiler Outputs
+# =============================================================================
+
+# Saídas do próprio compilador (LLVM IR, bitcode, etc.)
+*.ll
+*.bc
+*.s
+*.asm
+
+# =============================================================================
+# IDE / Editor
+# =============================================================================
+
+.vscode/*
+!.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*.tmp
+*~
+.cache/
+.cascade_tmp
+.cancellation
+*.agent
+
+# =============================================================================
+# Sistema
+# =============================================================================
+
+.DS_Store
+Thumbs.db
+*.log
+
+# =============================================================================
+# Python / Scripts
+# =============================================================================
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
