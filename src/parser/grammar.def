@@ -1,0 +1,137 @@
+// Sivert Language Grammar Definition
+
+// The following grammar uses an EBNF-like notation to specify the language structure.
+
+root ::= program;
+
+program ::= (declaration | statement)*;
+
+// === Declarations ===
+
+declaration ::= variable_declaration 
+              | function_declaration 
+              | class_declaration 
+              | struct_declaration 
+              | interface_declaration 
+              | enum_declaration 
+              | trait_declaration 
+              | impl_declaration 
+              | import_declaration 
+              | export_declaration 
+              | module_declaration;
+
+variable_declaration ::= 'let' identifier (':' type)? ('=' expression)? ';'
+                       | 'const' identifier (':' type)? '=' expression ';'
+                       | 'var' identifier (':' type)? ('=' expression)? ';'
+                       | 'auto' identifier '=' expression ';';
+
+function_declaration ::= ('function' | 'def') identifier parameter_list (':' type)? block;
+
+class_declaration ::= 'class' identifier (':' type (',' type)*)? '{' class_body '}';
+
+struct_declaration ::= 'struct' identifier '{' struct_body '}';
+
+interface_declaration ::= 'interface' identifier '{' interface_body '}';
+
+enum_declaration ::= 'enum' identifier '{' enum_body '}';
+
+trait_declaration ::= 'trait' identifier '{' trait_body '}';
+
+impl_declaration ::= 'impl' type 'for' type '{' impl_body '}';
+
+import_declaration ::= 'import' import_specifier (',' import_specifier)* 'from' string_literal ';';
+
+export_declaration ::= 'export' ('default')? (declaration | export_list);
+
+module_declaration ::= 'module' identifier '{' module_body '}';
+
+// === Statements ===
+
+statement ::= block
+            | expression_statement
+            | if_statement
+            | while_statement
+            | for_statement
+            | return_statement
+            | break_statement
+            | continue_statement
+            | match_statement;
+
+block ::= '{' statement* '}';
+
+expression_statement ::= expression ';';
+
+if_statement ::= 'if' expression block ('else' block)?;
+
+while_statement ::= 'while' expression block;
+
+for_statement ::= 'for' '(' expression? ';' expression? ';' expression? ')' block
+                 | 'for' identifier 'in' expression block;
+
+return_statement ::= 'return' expression? ';';
+
+break_statement ::= 'break' ';';
+
+continue_statement ::= 'continue' ';';
+
+match_statement ::= 'match' expression '{' match_arm* '}';
+
+// === Expressions ===
+
+expression ::= assignment;
+assignment ::= ternary ('=' expression)?;
+ternary ::= logical_or ('?' expression ':' expression)?;
+logical_or ::= logical_and ('||' logical_and)*;
+logical_and ::= equality ('&&' equality)*;
+equality ::= relational (('==' | '!=') relational)*;
+relational ::= additive (('<' | '>' | '<=' | '>=') additive)*;
+additive ::= multiplicative (('+' | '-') multiplicative)*;
+multiplicative ::= unary (('*' | '/' | '%') unary)*;
+unary ::= ('!' | '-' | '+')? primary;
+primary ::= identifier
+          | literal
+          | '(' expression ')'
+          | array_literal
+          | object_literal
+          | lambda;
+
+array_literal ::= '[' (expression (',' expression)*)? ']';
+
+object_literal ::= '{' (identifier ':' expression (',' identifier ':' expression)*)? '}';
+
+lambda ::= ('|' identifier (',' identifier)* '|')? '=>' (block | expression);
+
+// === Types ===
+
+type ::= identifier
+      | array_type
+      | function_type
+      | optional_type;
+
+array_type ::= '[' type ']';
+
+function_type ::= '(' type (',' type)* ')' '=>' type;
+
+optional_type ::= type '?';
+
+// === Utilities ===
+
+import_specifier ::= identifier ('as' identifier)?;
+
+export_list ::= '{' (identifier ('as' identifier)? (',' identifier ('as' identifier)?)*)? '}';
+
+literal ::= integer_literal
+          | float_literal
+          | string_literal
+          | boolean_literal;
+
+identifier ::= /[a-zA-Z_][a-zA-Z0-9_]*/;
+
+integer_literal ::= /[0-9]+/;
+
+float_literal ::= /[0-9]+\.[0-9]+/;
+
+string_literal ::= '"' /.*?/ '"';
+
+boolean_literal ::= 'true' | 'false';
+
