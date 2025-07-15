@@ -1,0 +1,45 @@
+# Sivert CMake Package Configuration File
+
+@PACKAGE_INIT@
+
+# Package version
+set(Sivert_VERSION "@PROJECT_VERSION@")
+set(Sivert_VERSION_MAJOR "@PROJECT_VERSION_MAJOR@")
+set(Sivert_VERSION_MINOR "@PROJECT_VERSION_MINOR@")
+set(Sivert_VERSION_PATCH "@PROJECT_VERSION_PATCH@")
+
+# Compute paths
+get_filename_component(Sivert_CMAKE_DIR "${CMAKE_CURRENT_LIST_FILE}" PATH)
+
+# Include directories
+set(Sivert_INCLUDE_DIRS "@PACKAGE_CMAKE_INSTALL_INCLUDEDIR@")
+
+# Library directories
+set(Sivert_LIBRARY_DIRS "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+
+# Stdlib path
+set(Sivert_STDLIB_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/sivert/stdlib")
+
+# Examples path
+set(Sivert_EXAMPLES_DIR "@PACKAGE_CMAKE_INSTALL_DATADIR@/sivert/examples")
+
+# Find LLVM (required dependency)
+find_package(LLVM 21 REQUIRED CONFIG QUIET)
+
+# Include target file
+include("${Sivert_CMAKE_DIR}/SivertTargets.cmake")
+
+# Set libraries
+set(Sivert_LIBRARIES Sivert::sivert_core)
+
+# Check required components
+check_required_components(Sivert)
+
+# Print status
+if(NOT Sivert_FIND_QUIETLY)
+    message(STATUS "Found Sivert ${Sivert_VERSION}")
+    message(STATUS "  Include dirs: ${Sivert_INCLUDE_DIRS}")
+    message(STATUS "  Library dirs: ${Sivert_LIBRARY_DIRS}")
+    message(STATUS "  Libraries:    ${Sivert_LIBRARIES}")
+    message(STATUS "  Stdlib dir:   ${Sivert_STDLIB_DIR}")
+endif()
