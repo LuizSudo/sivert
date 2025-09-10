@@ -1,0 +1,164 @@
+name: 'Setup Sivert Environment'
+description: 'Setup complete Sivert development environment'
+inputs:
+  llvm-version:
+    description: 'LLVM version to install'
+    required: false
+    default: '14'
+  enable-tools:
+    description: 'Enable development tools'
+    required: false
+    default: 'true'
+  enable-testing:
+    description: 'Enable testing framework'
+    required: false
+    default: 'true'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Cache LLVM
+      id: cache-llvm
+      uses: actions/cache@v3
+      with:
+        path: |
+          C:\llvm
+          /usr/local/llvm
+          ~/llvm
+        key: llvm-${{ inputs.llvm-version }}-${{ runner.os }}-${{ runner.arch }}
+
+    - name: Install LLVM (Ubuntu)
+      if: runner.os == 'Linux' && steps.cache-llvm.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        wget https://apt.llvm.org/llvm.sh
+        chmod +x llvm.sh
+        sudo ./llvm.sh ${{ inputs.llvm-version }}
+        sudo apt-get install -y llvm-${{ inputs.llvm-version }}-dev clang-${{ inputs.llvm-version }}
+        
+        # Create symlinks
+        sudo ln -sf /usr/bin/llvm-config-${{ inputs.llvm-version }} /usr/bin/llvm-config
+        sudo ln -sf /usr/bin/clang-${{ inputs.llvm-version }} /usr/bin/clang
+        sudo ln -sf /usr/bin/clang++-${{ inputs.llvm-version }} /usr/bin/clang++
+
+    - name: Install LLVM (macOS)
+      if: runner.os == 'macOS' && steps.cache-llvm.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        brew install llvm@${{ inputs.llvm-version }}
+        echo "/opt/homebrew/opt/llvm@${{ inputs.llvm-version }}/bin" >> $GITHUB_PATH
+        echo "LLVM_DIR=/opt/homebrew/opt/llvm@${{ inputs.llvm-version }}/lib/cmake/llvm" >> $GITHUB_ENV
+
+    - name: Install LLVM (Windows)
+      if: runner.os == 'Windows' && steps.cache-llvm.outputs.cache-hit != 'true'
+      shell: powershell
+      run: |
+        $version = "${{ inputs.llvm-version }}"
+        $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version.0.0/LLVM-$version.0.0-win64.exe"
+        $output = "llvm-installer.exe"
+        
+        Invoke-WebRequest -Uri $url -OutFile $output
+        Start-Process -FilePath $output -ArgumentList "/S", "/D=C:\llvm" -Wait
+        
+        echo "C:\llvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        echo "LLVM_DIR=C:\llvm\lib\cmake\llvm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    - name: Install Build Dependencies (Ubuntu)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y \
+          build-essential \
+          cmake \
+          ninja-build \
+          pkg-config \
+          libssl-dev \
+          zlib1g-dev \
+          libedit-dev \
+          libxml2-dev \
+          python3-dev \
+          swig \
+          doxygen \
+          graphviz
+
+    - name: Install Build Dependencies (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        brew install \
+          cmake \
+          ninja \
+          pkg-config \
+          openssl \
+          zlib \
+          libedit \
+          libxml2 \
+          python3 \
+          swig \
+          doxygen \
+          graphviz
+
+    - name: Install Build Dependencies (Windows)
+      if: runner.os == 'Windows'
+      shell: powershell
+      run: |
+        choco install -y cmake ninja pkgconfiglite
+        
+        # Install vcpkg for dependency management
+        git clone https://github.com/Microsoft/vcpkg.git C:\vcpkg
+        C:\vcpkg\bootstrap-vcpkg.bat
+        echo "VCPKG_ROOT=C:\vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+    - name: Setup Testing Framework
+      if: inputs.enable-testing == 'true'
+      shell: bash
+      run: |
+        # Install GoogleTest
+        if [[ "$RUNNER_OS" == "Linux" ]]; then
+          sudo apt-get install -y libgtest-dev libgmock-dev
+        elif [[ "$RUNNER_OS" == "macOS" ]]; then
+          brew install googletest
+        elif [[ "$RUNNER_OS" == "Windows" ]]; then
+          C:\vcpkg\vcpkg.exe install gtest:x64-windows
+        fi
+
+    - name: Setup Development Tools
+      if: inputs.enable-tools == 'true'
+      shell: bash
+      run: |
+        # Install additional development tools
+        if [[ "$RUNNER_OS" == "Linux" ]]; then
+          sudo apt-get install -y \
+            clang-format \
+            clang-tidy \
+            cppcheck \
+            valgrind \
+            gdb \
+            strace \
+            perf
+        elif [[ "$RUNNER_OS" == "macOS" ]]; then
+          brew install \
+            clang-format \
+            lldb \
+            dtrace
+        fi
+
+    - name: Verify Installation
+      shell: bash
+      run: |
+        echo "=== Verification ==="
+        cmake --version
+        llvm-config --version
+        clang --version
+        
+        if [[ "$RUNNER_OS" == "Linux" ]]; then
+          gdb --version
+          valgrind --version
+        elif [[ "$RUNNER_OS" == "macOS" ]]; then
+          lldb --version
+        fi
+        
+        echo "=== Environment ==="
+        echo "LLVM_DIR: $LLVM_DIR"
+        echo "PATH: $PATH"

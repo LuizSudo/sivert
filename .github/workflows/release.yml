@@ -1,0 +1,80 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      upload_url: ${{ steps.create_release.outputs.upload_url }}
+    
+    steps:
+    - name: Create Release
+      id: create_release
+      uses: actions/create-release@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        tag_name: ${{ github.ref }}
+        release_name: Release ${{ github.ref }}
+        draft: false
+        prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
+
+  build-and-upload:
+    needs: create-release
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, macos-12, windows-2022]
+        include:
+          - os: ubuntu-22.04
+            name: linux-x86_64
+            generator: Ninja
+          - os: macos-12
+            name: macos-x86_64
+            generator: Ninja
+          - os: windows-2022
+            name: windows-x86_64
+            generator: Visual Studio 17 2022
+    
+    runs-on: ${{ matrix.os }}
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Install Dependencies (Linux)
+      if: runner.os == 'Linux'
+      run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+    
+    - name: Install Dependencies (macOS)
+      if: runner.os == 'macOS'
+      run: brew install cmake ninja
+    
+    - name: Configure
+      run: |
+        cmake -B build \
+          ${{ runner.os == 'Windows' && '-G "Visual Studio 17 2022" -A x64' || '-G Ninja' }} \
+          -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+          -DSIVERT_BUILD_TESTS=OFF
+    
+    - name: Build
+      run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel
+    
+    - name: Package
+      working-directory: build
+      run: cpack -C ${{ env.BUILD_TYPE }}
+    
+    - name: Upload Release Asset
+      uses: actions/upload-release-asset@v1
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      with:
+        upload_url: ${{ needs.create-release.outputs.upload_url }}
+        asset_path: ./build/sivert-*-${{ matrix.name }}.*
+        asset_name: sivert-${{ github.ref_name }}-${{ matrix.name }}.tar.gz
+        asset_content_type: application/gzip

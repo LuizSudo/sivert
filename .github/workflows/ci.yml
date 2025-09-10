@@ -1,0 +1,181 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        compiler: [gcc-11, clang-14]
+    
+    steps:
+    - uses: actions/checkout@v3
+      with:
+        submodules: recursive
+    
+    - name: Install Dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y cmake ninja-build python3 \
+          ${{ matrix.compiler == 'gcc-11' && 'g++-11' || 'clang-14' }}
+    
+    - name: Cache LLVM
+      id: cache-llvm
+      uses: actions/cache@v3
+      with:
+        path: build/external
+        key: llvm-21-ubuntu-${{ matrix.compiler }}-${{ hashFiles('cmake/BuildLLVM.cmake') }}
+    
+    - name: Configure CMake
+      run: |
+        if [ "${{ matrix.compiler }}" = "gcc-11" ]; then
+          export CC=gcc-11 CXX=g++-11
+        else
+          export CC=clang-14 CXX=clang++-14
+        fi
+        cmake -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+          -DSIVERT_BUILD_TESTS=ON \
+          -DSIVERT_ENABLE_COVERAGE=${{ matrix.compiler == 'gcc-11' && 'ON' || 'OFF' }}
+    
+    - name: Build
+      run: cmake --build build --parallel $(nproc)
+    
+    - name: Test
+      working-directory: build
+      run: ctest --output-on-failure --parallel $(nproc)
+    
+    - name: Code Coverage
+      if: matrix.compiler == 'gcc-11'
+      run: |
+        sudo apt-get install -y lcov
+        lcov --capture --directory build --output-file coverage.info
+        lcov --remove coverage.info '/usr/*' '*/external/*' '*/tests/*' --output-file coverage_filtered.info
+        lcov --list coverage_filtered.info
+    
+    - name: Upload Coverage
+      if: matrix.compiler == 'gcc-11'
+      uses: codecov/codecov-action@v3
+      with:
+        files: ./coverage_filtered.info
+        flags: unittests
+        name: codecov-umbrella
+
+  build-macos:
+    runs-on: macos-12
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Install Dependencies
+      run: brew install cmake ninja
+    
+    - name: Cache LLVM
+      uses: actions/cache@v3
+      with:
+        path: build/external
+        key: llvm-21-macos-${{ hashFiles('cmake/BuildLLVM.cmake') }}
+    
+    - name: Configure CMake
+      run: |
+        cmake -B build -G Ninja \
+          -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+          -DSIVERT_BUILD_TESTS=ON
+    
+    - name: Build
+      run: cmake --build build --parallel $(sysctl -n hw.ncpu)
+    
+    - name: Test
+      working-directory: build
+      run: ctest --output-on-failure
+
+  build-windows:
+    runs-on: windows-2022
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Cache LLVM
+      uses: actions/cache@v3
+      with:
+        path: build/external
+        key: llvm-21-windows-${{ hashFiles('cmake/BuildLLVM.cmake') }}
+    
+    - name: Configure CMake
+      run: |
+        cmake -B build -G "Visual Studio 17 2022" -A x64 `
+          -DCMAKE_BUILD_TYPE=$env:BUILD_TYPE `
+          -DSIVERT_BUILD_TESTS=ON
+    
+    - name: Build
+      run: cmake --build build --config $env:BUILD_TYPE --parallel
+    
+    - name: Test
+      working-directory: build
+      run: ctest -C $env:BUILD_TYPE --output-on-failure
+
+  lint:
+    runs-on: ubuntu-22.04
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Install clang-tidy
+      run: sudo apt-get update && sudo apt-get install -y clang-tidy-14
+    
+    - name: Run clang-tidy
+      run: |
+        find src include -name '*.cpp' -o -name '*.hpp' | \
+        xargs clang-tidy-14 -p build || true
+
+  format-check:
+    runs-on: ubuntu-22.04
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Install clang-format
+      run: sudo apt-get update && sudo apt-get install -y clang-format-14
+    
+    - name: Check formatting
+      run: |
+        find src include -name '*.cpp' -o -name '*.hpp' | \
+        xargs clang-format-14 --dry-run --Werror
+
+  benchmarks:
+    runs-on: ubuntu-22.04
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    
+    steps:
+    - uses: actions/checkout@v3
+    
+    - name: Install Dependencies
+      run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
+    
+    - name: Cache LLVM
+      uses: actions/cache@v3
+      with:
+        path: build/external
+        key: llvm-21-ubuntu-benchmarks
+    
+    - name: Build Release
+      run: |
+        cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+        cmake --build build --parallel $(nproc)
+    
+    - name: Run Benchmarks
+      run: ./benchmarks/run_benchmarks.sh
+    
+    - name: Upload Results
+      uses: actions/upload-artifact@v3
+      with:
+        name: benchmark-results
+        path: benchmarks/results/
