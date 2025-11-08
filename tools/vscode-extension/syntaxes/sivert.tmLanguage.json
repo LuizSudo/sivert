@@ -1,0 +1,222 @@
+{
+    "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+    "name": "Sivert",
+    "patterns": [
+        {
+            "include": "#comments"
+        },
+        {
+            "include": "#keywords"
+        },
+        {
+            "include": "#strings"
+        },
+        {
+            "include": "#numbers"
+        },
+        {
+            "include": "#types"
+        },
+        {
+            "include": "#functions"
+        },
+        {
+            "include": "#operators"
+        },
+        {
+            "include": "#punctuation"
+        }
+    ],
+    "repository": {
+        "comments": {
+            "patterns": [
+                {
+                    "name": "comment.line.double-slash.sivert",
+                    "begin": "//",
+                    "end": "$"
+                },
+                {
+                    "name": "comment.block.sivert",
+                    "begin": "/\\*",
+                    "end": "\\*/"
+                }
+            ]
+        },
+        "keywords": {
+            "patterns": [
+                {
+                    "name": "keyword.control.sivert",
+                    "match": "\\b(if|else|while|for|match|break|continue|return|yield|await)\\b"
+                },
+                {
+                    "name": "keyword.declaration.sivert",
+                    "match": "\\b(function|let|const|mut|struct|enum|trait|impl|use|pub|mod|crate|super|self|Self)\\b"
+                },
+                {
+                    "name": "keyword.other.sivert",
+                    "match": "\\b(where|as|in|ref|move|static|extern|unsafe|async|dyn)\\b"
+                },
+                {
+                    "name": "storage.modifier.sivert",
+                    "match": "\\b(pub|mut|const|static|extern|unsafe|async)\\b"
+                }
+            ]
+        },
+        "strings": {
+            "patterns": [
+                {
+                    "name": "string.quoted.double.sivert",
+                    "begin": "\"",
+                    "end": "\"",
+                    "patterns": [
+                        {
+                            "name": "constant.character.escape.sivert",
+                            "match": "\\\\."
+                        },
+                        {
+                            "name": "constant.other.placeholder.sivert",
+                            "match": "\\{[^}]*\\}"
+                        }
+                    ]
+                },
+                {
+                    "name": "string.quoted.single.sivert",
+                    "begin": "'",
+                    "end": "'",
+                    "patterns": [
+                        {
+                            "name": "constant.character.escape.sivert",
+                            "match": "\\\\."
+                        }
+                    ]
+                },
+                {
+                    "name": "string.quoted.raw.sivert",
+                    "begin": "r\"",
+                    "end": "\""
+                }
+            ]
+        },
+        "numbers": {
+            "patterns": [
+                {
+                    "name": "constant.numeric.integer.hexadecimal.sivert",
+                    "match": "\\b0[xX][0-9a-fA-F]+(_[0-9a-fA-F]+)*\\b"
+                },
+                {
+                    "name": "constant.numeric.integer.octal.sivert",
+                    "match": "\\b0[oO][0-7]+(_[0-7]+)*\\b"
+                },
+                {
+                    "name": "constant.numeric.integer.binary.sivert",
+                    "match": "\\b0[bB][01]+(_[01]+)*\\b"
+                },
+                {
+                    "name": "constant.numeric.float.sivert",
+                    "match": "\\b[0-9]+(_[0-9]+)*\\.[0-9]+(_[0-9]+)*([eE][+-]?[0-9]+(_[0-9]+)*)?\\b"
+                },
+                {
+                    "name": "constant.numeric.integer.decimal.sivert",
+                    "match": "\\b[0-9]+(_[0-9]+)*\\b"
+                }
+            ]
+        },
+        "types": {
+            "patterns": [
+                {
+                    "name": "storage.type.primitive.sivert",
+                    "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f32|f64|bool|char|str|String)\\b"
+                },
+                {
+                    "name": "storage.type.sivert",
+                    "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+                },
+                {
+                    "name": "storage.type.generic.sivert",
+                    "match": "\\b[A-Z][a-zA-Z0-9_]*<[^>]*>\\b"
+                }
+            ]
+        },
+        "functions": {
+            "patterns": [
+                {
+                    "name": "entity.name.function.sivert",
+                    "match": "\\b[a-z_][a-zA-Z0-9_]*(?=\\s*\\()"
+                },
+                {
+                    "name": "entity.name.function.definition.sivert",
+                    "match": "(?<=function\\s+)[a-z_][a-zA-Z0-9_]*"
+                },
+                {
+                    "name": "support.function.builtin.sivert",
+                    "match": "\\b(println|print|panic|assert|debug_assert|todo|unimplemented|unreachable)\\b"
+                }
+            ]
+        },
+        "operators": {
+            "patterns": [
+                {
+                    "name": "keyword.operator.arithmetic.sivert",
+                    "match": "[+\\-*/%]"
+                },
+                {
+                    "name": "keyword.operator.comparison.sivert",
+                    "match": "(==|!=|<|>|<=|>=)"
+                },
+                {
+                    "name": "keyword.operator.logical.sivert",
+                    "match": "(&&|\\|\\||!)"
+                },
+                {
+                    "name": "keyword.operator.bitwise.sivert",
+                    "match": "(&|\\||\\^|<<|>>|~)"
+                },
+                {
+                    "name": "keyword.operator.assignment.sivert",
+                    "match": "(=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|<<=|>>=)"
+                },
+                {
+                    "name": "keyword.operator.range.sivert",
+                    "match": "(\\.\\.|\\.\\.=)"
+                },
+                {
+                    "name": "keyword.operator.access.sivert",
+                    "match": "(\\.|->|::)"
+                },
+                {
+                    "name": "keyword.operator.reference.sivert",
+                    "match": "(&|\\*)"
+                }
+            ]
+        },
+        "punctuation": {
+            "patterns": [
+                {
+                    "name": "punctuation.brackets.round.sivert",
+                    "match": "[()]"
+                },
+                {
+                    "name": "punctuation.brackets.square.sivert",
+                    "match": "[\\[\\]]"
+                },
+                {
+                    "name": "punctuation.brackets.curly.sivert",
+                    "match": "[{}]"
+                },
+                {
+                    "name": "punctuation.separator.comma.sivert",
+                    "match": ","
+                },
+                {
+                    "name": "punctuation.terminator.semicolon.sivert",
+                    "match": ";"
+                },
+                {
+                    "name": "punctuation.separator.colon.sivert",
+                    "match": ":"
+                }
+            ]
+        }
+    },
+    "scopeName": "source.sivert"
+}

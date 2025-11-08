@@ -1,0 +1,177 @@
+{
+    "Print to console": {
+        "prefix": ["println", "print"],
+        "body": [
+            "println(${1:message});"
+        ],
+        "description": "Print a message to the console"
+    },
+    "Function": {
+        "prefix": ["function", "fn", "def"],
+        "body": [
+            "function ${1:name}(${2:params}) -> ${3:return_type} {",
+            "    $4",
+            "}"
+        ],
+        "description": "Define a function"
+    },
+    "Main function": {
+        "prefix": ["main"],
+        "body": [
+            "function main() {",
+            "    ${1:// TODO: Implement main}",
+            "}"
+        ],
+        "description": "Main entry point"
+    },
+    "If statement": {
+        "prefix": ["if"],
+        "body": [
+            "if (${1:condition}) {",
+            "    $2",
+            "}"
+        ],
+        "description": "If conditional"
+    },
+    "If-else statement": {
+        "prefix": ["ifelse"],
+        "body": [
+            "if (${1:condition}) {",
+            "    $2",
+            "} else {",
+            "    $3",
+            "}"
+        ],
+        "description": "If-else conditional"
+    },
+    "While loop": {
+        "prefix": ["while"],
+        "body": [
+            "while (${1:condition}) {",
+            "    $2",
+            "}"
+        ],
+        "description": "While loop"
+    },
+    "For loop": {
+        "prefix": ["for"],
+        "body": [
+            "for (let ${1:i} = ${2:0}; ${1:i} < ${3:length}; ${1:i}++) {",
+            "    $4",
+            "}"
+        ],
+        "description": "For loop with index"
+    },
+    "Struct": {
+        "prefix": ["struct"],
+        "body": [
+            "struct ${1:Name} {",
+            "    ${2:field}: ${3:type},",
+            "}"
+        ],
+        "description": "Define a struct"
+    },
+    "Enum": {
+        "prefix": ["enum"],
+        "body": [
+            "enum ${1:Name} {",
+            "    ${2:Variant},",
+            "}"
+        ],
+        "description": "Define an enum"
+    },
+    "Match": {
+        "prefix": ["match"],
+        "body": [
+            "match ${1:value} {",
+            "    ${2:pattern} => ${3:result},",
+            "}"
+        ],
+        "description": "Match expression"
+    },
+    "Trait": {
+        "prefix": ["trait"],
+        "body": [
+            "trait ${1:Name} {",
+            "    fn ${2:method}(${3:params}) -> ${4:return_type};",
+            "}"
+        ],
+        "description": "Define a trait"
+    },
+    "Impl": {
+        "prefix": ["impl"],
+        "body": [
+            "impl ${1:Trait} for ${2:Type} {",
+            "    $3",
+            "}"
+        ],
+        "description": "Implement trait for type"
+    },
+    "Let binding": {
+        "prefix": ["let"],
+        "body": [
+            "let ${1:name}: ${2:type} = ${3:value};"
+        ],
+        "description": "Variable declaration"
+    },
+    "Constant": {
+        "prefix": ["const"],
+        "body": [
+            "const ${1:NAME}: ${2:type} = ${3:value};"
+        ],
+        "description": "Constant declaration"
+    },
+    "Import": {
+        "prefix": ["import", "use"],
+        "body": [
+            "import ${1:module};"
+        ],
+        "description": "Import a module"
+    },
+    "Import from": {
+        "prefix": ["from"],
+        "body": [
+            "from ${1:module} import ${2:item};"
+        ],
+        "description": "Import specific items from module"
+    },
+    "Try-catch": {
+        "prefix": ["try"],
+        "body": [
+            "try {",
+            "    $1",
+            "} catch (${2:e}) {",
+            "    $3",
+            "}"
+        ],
+        "description": "Try-catch block"
+    },
+    "Unit test": {
+        "prefix": ["test"],
+        "body": [
+            "#[test]",
+            "fn ${1:test_name}() {",
+            "    ${2:assert!(...)};",
+            "}"
+        ],
+        "description": "Unit test function"
+    },
+    "Public function": {
+        "prefix": ["pubfn"],
+        "body": [
+            "pub fn ${1:name}(${2:params}) -> ${3:return_type} {",
+            "    $4",
+            "}"
+        ],
+        "description": "Public function"
+    },
+    "Generic function": {
+        "prefix": ["genfn"],
+        "body": [
+            "fn ${1:name}<${2:T}>(${3:params}) -> ${4:return_type} {",
+            "    $5",
+            "}"
+        ],
+        "description": "Generic function"
+    }
+}

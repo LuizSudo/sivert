@@ -1,0 +1,448 @@
+{
+    "name": "sivert-language-support",
+    "displayName": "Sivert Language Support",
+    "description": "Full language support for Sivert programming language with LSP, formatting, debugging, and more",
+    "version": "1.0.0",
+    "publisher": "sivert-lang",
+    "license": "MIT",
+    "engines": {
+        "vscode": "^1.74.0"
+    },
+    "categories": [
+        "Programming Languages",
+        "Linters",
+        "Formatters",
+        "Debuggers",
+        "Snippets"
+    ],
+    "keywords": [
+        "sivert",
+        "programming language",
+        "systems programming",
+        "memory safety",
+        "LSP",
+        "language server"
+    ],
+    "main": "./out/extension.js",
+    "contributes": {
+        "languages": [
+            {
+                "id": "sivert",
+                "aliases": [
+                    "Sivert",
+                    "sivert"
+                ],
+                "extensions": [
+                    ".sv"
+                ],
+                "configuration": "./language-configuration.json",
+                "icon": {
+                    "light": "./icons/sivert-icon.svg",
+                    "dark": "./icons/sivert-icon.svg"
+                }
+            }
+        ],
+        "grammars": [
+            {
+                "language": "sivert",
+                "scopeName": "source.sivert",
+                "path": "./syntaxes/sivert.tmLanguage.json",
+                "embeddedLanguages": {
+                    "meta.embedded.block.json": "json"
+                }
+            }
+        ],
+        "snippets": [
+            {
+                "language": "sivert",
+                "path": "./snippets/sivert.code-snippets"
+            }
+        ],
+        "configuration": {
+            "type": "object",
+            "title": "Sivert Language",
+            "properties": {
+                "sivert.languageServer.path": {
+                    "type": "string",
+                    "default": "sivlsp",
+                    "description": "Path to the Sivert language server executable",
+                    "scope": "machine"
+                },
+                "sivert.languageServer.args": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    },
+                    "default": [],
+                    "description": "Arguments to pass to the language server"
+                },
+                "sivert.trace.server": {
+                    "type": "string",
+                    "enum": [
+                        "off",
+                        "messages",
+                        "verbose"
+                    ],
+                    "default": "off",
+                    "description": "Traces the communication between VS Code and the language server"
+                },
+                "sivert.format.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable code formatting via sivfmt"
+                },
+                "sivert.formatter.path": {
+                    "type": "string",
+                    "default": "sivfmt",
+                    "description": "Path to the Sivert formatter executable"
+                },
+                "sivert.formatter.style": {
+                    "type": "string",
+                    "enum": [
+                        "default",
+                        "google",
+                        "mozilla",
+                        "webkit",
+                        "microsoft"
+                    ],
+                    "default": "default",
+                    "description": "Formatting style to use"
+                },
+                "sivert.formatter.configFile": {
+                    "type": [
+                        "string",
+                        "null"
+                    ],
+                    "default": null,
+                    "description": "Path to custom formatter configuration file"
+                },
+                "sivert.formatOnSave": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Format document on save"
+                },
+                "sivert.diagnostics.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable diagnostics"
+                },
+                "sivert.completion.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable auto-completion"
+                },
+                "sivert.hover.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable hover information"
+                },
+                "sivert.definition.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable go-to-definition"
+                },
+                "sivert.references.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable find references"
+                },
+                "sivert.rename.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable rename symbol"
+                },
+                "sivert.codeActions.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable code actions (quick fixes)"
+                },
+                "sivert.semanticHighlighting.enable": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Enable/disable semantic highlighting"
+                },
+                "sivert.packageManager.path": {
+                    "type": "string",
+                    "default": "sivpm",
+                    "description": "Path to the Sivert package manager executable"
+                },
+                "sivert.debugger.path": {
+                    "type": "string",
+                    "default": "sivdbg",
+                    "description": "Path to the Sivert debugger executable"
+                }
+            }
+        },
+        "commands": [
+            {
+                "command": "sivert.restartLanguageServer",
+                "title": "Restart Language Server",
+                "category": "Sivert",
+                "icon": "$(debug-restart)"
+            },
+            {
+                "command": "sivert.showOutputChannel",
+                "title": "Show Language Server Output",
+                "category": "Sivert",
+                "icon": "$(output)"
+            },
+            {
+                "command": "sivert.compile",
+                "title": "Compile",
+                "category": "Sivert",
+                "icon": "$(debug-start)"
+            },
+            {
+                "command": "sivert.run",
+                "title": "Run",
+                "category": "Sivert",
+                "icon": "$(play)"
+            },
+            {
+                "command": "sivert.build",
+                "title": "Build Project",
+                "category": "Sivert",
+                "icon": "$(gear)"
+            },
+            {
+                "command": "sivert.format",
+                "title": "Format Document",
+                "category": "Sivert",
+                "icon": "$(edit)"
+            },
+            {
+                "command": "sivert.formatSelection",
+                "title": "Format Selection",
+                "category": "Sivert",
+                "icon": "$(edit)"
+            },
+            {
+                "command": "sivert.checkFormatting",
+                "title": "Check Formatting",
+                "category": "Sivert",
+                "icon": "$(check)"
+            },
+            {
+                "command": "sivert.packageInit",
+                "title": "Initialize Package",
+                "category": "Sivert Package",
+                "icon": "$(new-folder)"
+            },
+            {
+                "command": "sivert.packageInstall",
+                "title": "Install Dependencies",
+                "category": "Sivert Package",
+                "icon": "$(cloud-download)"
+            },
+            {
+                "command": "sivert.packageAdd",
+                "title": "Add Package",
+                "category": "Sivert Package",
+                "icon": "$(add)"
+            },
+            {
+                "command": "sivert.packageUpdate",
+                "title": "Update Packages",
+                "category": "Sivert Package",
+                "icon": "$(sync)"
+            },
+            {
+                "command": "sivert.debug",
+                "title": "Start Debugging",
+                "category": "Sivert Debug",
+                "icon": "$(debug-alt)"
+            },
+            {
+                "command": "sivert.debugAttach",
+                "title": "Attach to Process",
+                "category": "Sivert Debug",
+                "icon": "$(debug-disconnect)"
+            },
+            {
+                "command": "sivert.createNewProject",
+                "title": "Create New Project",
+                "category": "Sivert",
+                "icon": "$(file-directory-create)"
+            },
+            {
+                "command": "sivert.openDocumentation",
+                "title": "Open Documentation",
+                "category": "Sivert",
+                "icon": "$(book)"
+            }
+        ],
+        "keybindings": [
+            {
+                "command": "sivert.compile",
+                "key": "ctrl+shift+b",
+                "mac": "cmd+shift+b",
+                "when": "editorLangId == sivert"
+            },
+            {
+                "command": "sivert.run",
+                "key": "ctrl+f5",
+                "mac": "cmd+f5",
+                "when": "editorLangId == sivert"
+            },
+            {
+                "command": "sivert.debug",
+                "key": "f5",
+                "mac": "f5",
+                "when": "editorLangId == sivert"
+            },
+            {
+                "command": "sivert.format",
+                "key": "ctrl+shift+i",
+                "mac": "cmd+shift+i",
+                "when": "editorLangId == sivert && editorHasDocumentFormattingProvider"
+            },
+            {
+                "command": "sivert.restartLanguageServer",
+                "key": "ctrl+shift+r",
+                "mac": "cmd+shift+r",
+                "when": "editorLangId == sivert"
+            }
+        ],
+        "menus": {
+            "editor/context": [
+                {
+                    "when": "editorLangId == sivert",
+                    "command": "sivert.compile",
+                    "group": "sivert@1"
+                },
+                {
+                    "when": "editorLangId == sivert",
+                    "command": "sivert.run",
+                    "group": "sivert@2"
+                },
+                {
+                    "when": "editorLangId == sivert",
+                    "command": "sivert.debug",
+                    "group": "sivert@3"
+                },
+                {
+                    "when": "editorLangId == sivert",
+                    "command": "sivert.format",
+                    "group": "sivert@4"
+                }
+            ],
+            "explorer/context": [
+                {
+                    "when": "resourceExtname == .sv",
+                    "command": "sivert.compile",
+                    "group": "sivert@1"
+                },
+                {
+                    "when": "resourceExtname == .sv",
+                    "command": "sivert.run",
+                    "group": "sivert@2"
+                }
+            ],
+            "commandPalette": [
+                {
+                    "command": "sivert.createNewProject",
+                    "when": "true"
+                }
+            ]
+        },
+        "debuggers": [
+            {
+                "type": "sivert",
+                "label": "Sivert Debugger",
+                "program": "${config:sivert.debugger.path}",
+                "configurationAttributes": {
+                    "launch": {
+                        "required": [
+                            "program"
+                        ],
+                        "properties": {
+                            "program": {
+                                "type": "string",
+                                "description": "Absolute path to the Sivert program to debug",
+                                "default": "${workspaceFolder}/main.sv"
+                            },
+                            "args": {
+                                "type": "array",
+                                "description": "Command line arguments passed to the program",
+                                "default": [],
+                                "items": {
+                                    "type": "string"
+                                }
+                            },
+                            "cwd": {
+                                "type": "string",
+                                "description": "Working directory for the debug session",
+                                "default": "${workspaceFolder}"
+                            },
+                            "env": {
+                                "type": "object",
+                                "description": "Environment variables",
+                                "default": {}
+                            },
+                            "stopOnEntry": {
+                                "type": "boolean",
+                                "description": "Automatically stop after launch",
+                                "default": false
+                            },
+                            "console": {
+                                "enum": [
+                                    "internalConsole",
+                                    "integratedTerminal",
+                                    "externalTerminal"
+                                ],
+                                "description": "Console to use",
+                                "default": "integratedTerminal"
+                            }
+                        }
+                    }
+                },
+                "initialConfigurations": [
+                    {
+                        "type": "sivert",
+                        "request": "launch",
+                        "name": "Debug Sivert Program",
+                        "program": "${workspaceFolder}/main.sv",
+                        "args": [],
+                        "cwd": "${workspaceFolder}",
+                        "env": {},
+                        "stopOnEntry": false,
+                        "console": "integratedTerminal"
+                    }
+                ]
+            }
+        ]
+    },
+    "activationEvents": [
+        "onLanguage:sivert",
+        "workspaceContains:**/*.sv",
+        "onCommand:sivert.createNewProject"
+    ],
+    "dependencies": {
+        "vscode-languageclient": "^8.1.0"
+    },
+    "devDependencies": {
+        "@types/node": "16.x",
+        "@types/vscode": "^1.74.0",
+        "@typescript-eslint/eslint-plugin": "^5.45.0",
+        "@typescript-eslint/parser": "^5.45.0",
+        "eslint": "^8.28.0",
+        "typescript": "^4.9.4"
+    },
+    "scripts": {
+        "vscode:prepublish": "npm run compile",
+        "compile": "tsc -p ./",
+        "watch": "tsc -watch -p ./",
+        "lint": "eslint src --ext ts",
+        "lint:fix": "eslint src --ext ts --fix",
+        "test": "node ./out/test/runTest.js",
+        "package": "vsce package"
+    },
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/sivert-lang/vscode-sivert.git"
+    },
+    "bugs": {
+        "url": "https://github.com/sivert-lang/vscode-sivert/issues"
+    },
+    "homepage": "https://sivert-lang.org"
+}
