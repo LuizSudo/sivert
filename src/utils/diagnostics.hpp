@@ -23,6 +23,13 @@ struct Diagnostic {
   std::string format(bool use_colors = true) const;
   std::string format_with_source(const std::string& source_code,
                                  bool use_colors = true) const;
+
+  // Rust-style rendering with a `--> file:line:col` header, the offending
+  // source line and a caret pointing at the column. Used by the CLI so every
+  // diagnostic (lexer/parser/semantic/memory) carries source context.
+  std::string format_with_context(const std::string& source_code,
+                                  const std::string& filename,
+                                  bool use_colors = true) const;
 };
 
 class Diagnostics {
