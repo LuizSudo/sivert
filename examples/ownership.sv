@@ -1,56 +1,57 @@
-// Ownership and memory management example
-// Demonstrates automatic memory management without GC
+// Ownership and borrow-checking example.
+// Memory safety is enforced at compile time: each value has a single owner,
+// values can be moved or borrowed, and analysis rejects invalid programs
+// before code generation. Generated code does not rely on a runtime garbage
+// collector or reference counting.
 
 struct Buffer {
-    data: int[],
-    size: int
+    size: int,
+    mark: int
 }
 
 function create_buffer(size: int) -> Buffer {
-    let data = allocate_array(size)
-    return Buffer { data: data, size: size }
+    return Buffer { size: size, mark: 0 }
+}
+
+function read_buffer(buffer: &Buffer) {
+    // Immutable borrow - read only.
+    println("Reading buffer:")
+    println(buffer.size.to_string())
+}
+
+function mark_buffer(buffer: &mut Buffer, value: int) {
+    // Mutable borrow - may modify the referenced value.
+    buffer.mark = value
 }
 
 function process_buffer(buffer: Buffer) {
-    // Ownership transferred here
-    println("Processing buffer of size: " + buffer.size.to_string())
-    
-    for i in 0..buffer.size {
-        buffer.data[i] = i * 2
-    }
-    // Buffer automatically cleaned up when going out of scope
-}
-
-function borrow_example(buffer: &Buffer) {
-    // Borrowed reference - no ownership transfer
-    println("Reading buffer: " + buffer.size.to_string())
-    // Cannot modify buffer through immutable reference
+    // Ownership is transferred here; `buffer` is released when this
+    // function returns.
+    println("Processing buffer:")
+    println(buffer.size.to_string())
 }
 
 function main() -> int {
-    // Create buffer - 'buf' owns it
-    let buf = create_buffer(100)
-    
-    // Borrow buffer (read-only)
-    borrow_example(&buf)
-    
-    // Transfer ownership to process_buffer
-    process_buffer(buf)
-    // buf is no longer valid here - moved
-    
-    // Create another buffer
-    let buf2 = create_buffer(50)
-    
-    // Borrow mutably
-    fill_buffer(&mut buf2, 42)
-    
-    println("Program complete - all memory automatically freed")
-    return 0
-}
+    let mut buf = create_buffer(100)
 
-function fill_buffer(buffer: &mut Buffer, value: int) {
-    // Mutable borrow - can modify
-    for i in 0..buffer.size {
-        buffer.data[i] = value
+    // A temporary immutable borrow; it ends before the mutable borrow below.
+    read_buffer(&buf)
+
+    // Mutable borrow of buf, then read the value again from main.
+    mark_buffer(&mut buf, 42)
+    println("Marked:")
+    println(buf.mark.to_string())
+
+    // Ownership is moved into process_buffer; buf is no longer usable here.
+    process_buffer(buf)
+
+    // Local values are released when they go out of scope.
+    let mut total = 0
+    for i in 0..10 {
+        total = total + i
     }
+    println("Total:")
+    println(total.to_string())
+
+    return 0
 }

@@ -7,6 +7,8 @@ message(STATUS "Examples build enabled")
 
 # Find all .sv example files
 file(GLOB EXAMPLE_FILES "${CMAKE_CURRENT_SOURCE_DIR}/*.sv")
+list(LENGTH EXAMPLE_FILES EXAMPLE_FILE_COUNT)
+message(STATUS "Found ${EXAMPLE_FILE_COUNT} example files")
 
 # Create a custom target for building all examples
 add_custom_target(build-examples ALL
@@ -40,5 +42,3 @@ foreach(EXAMPLE_FILE ${EXAMPLE_FILES})
     
     add_dependencies(build-examples example-${EXAMPLE_NAME})
 endforeach()
-
-message(STATUS "Found ${CMAKE_MATCH_COUNT} example files")

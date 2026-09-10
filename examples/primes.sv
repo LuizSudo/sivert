@@ -1,25 +1,33 @@
+// Counts prime numbers in a range using trial division.
+// Demonstrates functions, range loops, while loops, if/else, and integer
+// arithmetic.
+
+function is_prime(n: int) -> bool {
+    if n < 2 {
+        return false
+    }
+    let mut i = 2
+    while i * i <= n {
+        if n % i == 0 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+function count_primes(limit: int) -> int {
+    let mut count = 0
+    for n in 0..limit {
+        if is_prime(n) {
+            count = count + 1
+        }
+    }
+    return count
+}
 
 function main() -> int {
-    let listener: long = tcp_listen(8080)
-    if listener < 0 {
-        println("tcp_listen failed")
-        return 1
-    }
-
-    println("Listening on http://0.0.0.0:8080")
-
-    let client: long = tcp_accept(listener)
-    if client < 0 {
-        println("tcp_accept failed")
-        tcp_close(listener)
-        return 1
-    }
-
-    let html = "<!doctype html><html><head><meta charset=\"utf-8\"><title>Sivert</title></head><body><h1>Hello, World!</h1><p>Server from Sivert.</p></body></html>\n"
-    let resp = "HTTP/1.0 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n" + html
-    tcp_write_string(client, resp)
-
-    tcp_close(client)
-    tcp_close(listener)
+    println("Prime count below 100:")
+    println(count_primes(100).to_string())
     return 0
 }
