@@ -43,10 +43,20 @@ class SymbolTable {
   std::shared_ptr<Scope> global() const { return global_; }
   std::shared_ptr<Scope> current() const { return current_; }
 
-  void push_scope() { current_ = current_->create_child_scope(Scope::ScopeType::BLOCK); }
+  // Push/pop scopes. `type` defaults to BLOCK but callers may pass
+  // FUNCTION/CLASS/etc. so that find_function_scope()/find_class_scope()
+  // work correctly. The lookup cache is invalidated whenever the scope
+  // chain changes to avoid stale symbol lookups.
+  void push_scope(Scope::ScopeType type = Scope::ScopeType::BLOCK) {
+    current_ = current_->create_child_scope(type);
+    invalidate_cache();
+  }
+  void invalidate_cache() { lookup_cache_.clear(); }
   void pop_scope() {
-    if (auto p = current_->get_parent())
+    if (auto p = current_->get_parent()) {
       current_ = p;
+      invalidate_cache();
+    }
   }
 
   bool define(const Symbol& sym) {

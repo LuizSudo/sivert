@@ -88,6 +88,7 @@ enum class TokenType {
   // Keywords - Functions
   FUNCTION,
   DEF,
+  EXTERN,
   ASYNC,
   AWAIT,
   RETURN,

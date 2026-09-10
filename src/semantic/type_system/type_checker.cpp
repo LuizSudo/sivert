@@ -820,6 +820,17 @@ void TypeChecker::visit(AssignmentNode& node) {
   }
   node.left->accept(*this);
   node.right->accept(*this);
+
+  // Enforce const: assignment to an immutable variable is an error.
+  if (auto* ident = dynamic_cast<ast::IdentifierNode*>(node.left.get())) {
+    auto sym = symbols_.resolve(ident->name);
+    if (sym.has_value() && sym->kind == SymbolKind::VARIABLE &&
+        !sym->is_mutable) {
+      error(node.position,
+            "Cannot assign to const variable '" + ident->name + "'", "SEM110");
+    }
+  }
+
   check_assignment_compatibility(node);
   auto lt = get_type(node.left.get());
   set_type(&node, lt ? lt : registry_.void_type());
@@ -1212,7 +1223,7 @@ void TypeChecker::visit(FunctionDeclNode& node) {
   enter_function_context(node.name, ret);
   if (node.body)
     node.body->accept(*this);
-  if (ret->name != "void" && !has_returned_) {
+  if (ret->name != "void" && !has_returned_ && !node.is_external) {
     warning(node.position, "Function may exit without returning a value",
             "SEMW201");
   }

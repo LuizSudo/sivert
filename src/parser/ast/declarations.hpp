@@ -159,6 +159,7 @@ class FunctionDeclNode : public Declaration {
   bool is_abstract;
   bool is_const;
   bool is_exported;
+  bool is_external{false};  // extern function - FFI declaration w/o body
   AccessModifier access;
 
   // Generics

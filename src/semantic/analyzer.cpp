@@ -437,6 +437,7 @@ void SemanticAnalyzer::declare_variable(const std::string& name, Position pos,
   var_info.is_used = false;
   var_info.is_parameter = is_parameter;
   var_info.is_captured = false;
+  var_info.is_initialized = is_parameter;
 
   // Check for variable shadowing
   auto* existing_var = find_variable_in_scope_chain(name);
@@ -455,6 +456,14 @@ void SemanticAnalyzer::use_variable(const std::string& name, Position pos) {
   if (var_info) {
     var_info->is_used = true;
     var_info->usage_positions.push_back(pos);
+
+    // Detect use-before-initialization: a variable declared without an
+    // initializer (and not yet assigned) must not be read.
+    if (!var_info->is_initialized) {
+      reporter_.report_error(
+          "Variable '" + name + "' is used before it is initialized",
+          pos, "SEM110");
+    }
 
     // Check for closure capture
     if (!lambda_scope_stack_.empty()) {
@@ -477,6 +486,32 @@ void SemanticAnalyzer::use_variable(const std::string& name, Position pos) {
       }
     }
   }
+}
+
+void SemanticAnalyzer::mark_variable_initialized(const std::string& name,
+                                                 Position pos) {
+  auto* var_info = find_variable_in_scope_chain(name);
+  if (var_info) {
+    var_info->is_initialized = true;
+  }
+}
+
+bool SemanticAnalyzer::is_variable_initialized(const std::string& name) const {
+  // find_variable_in_scope_chain is non-const, so we replicate the lookup here
+  std::string search_scope = current_scope_id_;
+  while (!search_scope.empty()) {
+    auto scope_it = scopes_.find(search_scope);
+    if (scope_it != scopes_.end()) {
+      auto var_it = scope_it->second.variables.find(name);
+      if (var_it != scope_it->second.variables.end()) {
+        return var_it->second.is_initialized;
+      }
+      search_scope = scope_it->second.parent_scope;
+    } else {
+      break;
+    }
+  }
+  return true;  // Unknown variables are assumed initialized (checked elsewhere)
 }
 
 VariableInfo* SemanticAnalyzer::find_variable_in_scope_chain(
@@ -833,6 +868,8 @@ class SemanticAnalyzer::VariableDeclarationCollector : public NoOpASTVisitor {
   void visit(ast::VariableDeclNode& node) override {
     analyzer_.declare_variable(node.name, node.position);
     if (node.initializer) {
+      // A variable with an initializer is initialized at its declaration site.
+      analyzer_.mark_variable_initialized(node.name, node.position);
       node.initializer->accept(*this);
     }
   }
@@ -1640,6 +1677,13 @@ class SemanticAnalyzer::VariableUsageVisitor : public NoOpASTVisitor {
     // Analyze RHS first
     if (node.right) {
       node.right->accept(*this);
+    }
+
+    // The LHS is a write target, so a plain assignment initializes the
+    // variable rather than reading it. Mark it as initialized before visiting.
+    if (auto* ident =
+            dynamic_cast<ast::IdentifierNode*>(node.left.get())) {
+      analyzer_.mark_variable_initialized(ident->name, node.position);
     }
 
     // Then LHS (which might be a variable usage)

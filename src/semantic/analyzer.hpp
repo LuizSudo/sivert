@@ -20,6 +20,7 @@ struct VariableInfo {
   bool is_used;
   bool is_parameter;
   bool is_captured;  // For closures
+  bool is_initialized;  // Whether a value has been assigned before first use
   std::vector<Position> usage_positions;
 };
 
@@ -201,6 +202,9 @@ class SemanticAnalyzer {
   void declare_variable(const std::string& name, Position pos,
                         bool is_parameter = false);
   void use_variable(const std::string& name, Position pos);
+  void mark_variable_initialized(const std::string& name,
+                                 Position pos = Position{});
+  bool is_variable_initialized(const std::string& name) const;
   void analyze_variable_usage(ast::ASTNode& node);
   void analyze_program_for_variable_usage();
   void analyze_program_for_variable_usage(

@@ -20,6 +20,7 @@ void KeywordMap::initialize() {
   // Function Keywords
   keywords["function"] = TokenType::FUNCTION;
   keywords["def"] = TokenType::DEF;
+  keywords["extern"] = TokenType::EXTERN;
   keywords["async"] = TokenType::ASYNC;
   keywords["await"] = TokenType::AWAIT;
   keywords["return"] = TokenType::RETURN;
@@ -269,6 +270,8 @@ const char* token_type_to_string(TokenType type) {
       return "FUNCTION";
     case TokenType::DEF:
       return "DEF";
+    case TokenType::EXTERN:
+      return "EXTERN";
     case TokenType::ASYNC:
       return "ASYNC";
     case TokenType::AWAIT:
