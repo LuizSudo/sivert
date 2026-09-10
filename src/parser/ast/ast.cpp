@@ -208,7 +208,7 @@ class ValidationVisitor : public ASTVisitor {
     if (node.is_abstract && node.body) {
       add_error("Abstract function cannot have body", node.position);
     }
-    if (!node.is_abstract && !node.body) {
+    if (!node.is_abstract && !node.is_external && !node.body) {
       add_error("Non-abstract function must have body", node.position);
     }
 

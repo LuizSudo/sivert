@@ -201,6 +201,7 @@ void Parser::synchronize() {
       case TokenType::CLASS:
       case TokenType::FUNCTION:
       case TokenType::DEF:
+      case TokenType::EXTERN:
       case TokenType::VAR:
       case TokenType::LET:
       case TokenType::CONST:
@@ -236,6 +237,28 @@ void Parser::exit_recursion() {
   if (state.recursion_depth > 0) {
     state.recursion_depth--;
   }
+}
+
+// SAFE TOKEN VALUE ACCESS
+
+const std::string& Parser::string_value(const Token& token) const {
+  if (std::holds_alternative<std::string>(token.value)) {
+    return std::get<std::string>(token.value);
+  }
+  // Fall back to the lexeme for tokens that carry their text only in the
+  // lexeme (e.g. a symmetric INVALID token). If that is empty too, produce a
+  // recoverable diagnostic instead of crashing with bad_variant_access.
+  if (!token.lexeme.empty()) {
+    return token.lexeme;
+  }
+  throw ParseError("expected a string-valued token, got token '" +
+                       std::string(sivert::token_type_to_string(token.type)) +
+                       "'",
+                   token.position);
+}
+
+std::string Parser::string_value_copy(const Token& token) const {
+  return string_value(token);
 }
 
 // PROGRAM PARSING
@@ -318,6 +341,16 @@ ast::DeclarationPtr Parser::parse_top_level_declaration() {
       result = parse_function_declaration();
     } else if (check(TokenType::DEF)) {
       result = parse_def_declaration();
+    }
+    // Handle FFI (extern) function declarations
+    else if (check(TokenType::EXTERN)) {
+      advance();  // consume 'extern'
+      if (check(TokenType::FUNCTION)) {
+        result = parse_function_declaration(/*is_extern=*/true);
+      } else {
+        error("Expected 'function' after 'extern'");
+        synchronize();
+      }
     }
     // Handle class-like declarations
     else if (check(TokenType::CLASS)) {
@@ -516,6 +549,7 @@ bool Parser::is_declaration_start(TokenType type) const {
     case TokenType::AUTO:
     case TokenType::FUNCTION:
     case TokenType::DEF:
+    case TokenType::EXTERN:
     case TokenType::CLASS:
     case TokenType::STRUCT:
     case TokenType::INTERFACE:
@@ -686,13 +720,12 @@ std::string format_parse_errors(const std::vector<ParseError>& errors,
 // EXPRESSION PARSING
 
 ast::ExpressionPtr Parser::parse_expression_internal() {
-  enter_recursion();
-  auto result = parse_assignment();
-  exit_recursion();
-  return result;
+  RecursionGuard scope(*this);
+  return parse_assignment();
 }
 
 ast::ExpressionPtr Parser::parse_assignment() {
+  RecursionGuard scope(*this);
   auto expr = parse_ternary();
 
   if (is_assignment_operator(peek().type)) {
@@ -709,6 +742,7 @@ ast::ExpressionPtr Parser::parse_assignment() {
 }
 
 ast::ExpressionPtr Parser::parse_ternary() {
+  RecursionGuard scope(*this);
   auto expr = parse_binary_expression(Precedence::NULL_COALESCE);
 
   if (match(TokenType::QUESTION)) {
@@ -725,6 +759,7 @@ ast::ExpressionPtr Parser::parse_ternary() {
 }
 
 ast::ExpressionPtr Parser::parse_binary_expression(Precedence min_precedence) {
+  RecursionGuard scope(*this);
   auto left = parse_unary();
 
   while (!is_at_end()) {
@@ -748,11 +783,12 @@ ast::ExpressionPtr Parser::parse_binary_expression(Precedence min_precedence) {
 }
 
 ast::ExpressionPtr Parser::parse_unary() {
+  RecursionGuard scope(*this);
   if (check(TokenType::AMPERSAND)) {
     Token amp_token = advance();
     bool is_mut = false;
     if (check(TokenType::IDENTIFIER) &&
-        std::get<std::string>(peek().value) == "mut") {
+        string_value(peek()) == "mut") {
       advance();
       is_mut = true;
     }
@@ -892,9 +928,9 @@ ast::ExpressionPtr Parser::parse_object_literal() {
         // For simplicity, convert expression to string representation
         key = key_expr->to_string();
       } else if (match(TokenType::IDENTIFIER)) {
-        key = std::get<std::string>(previous().value);
+        key = string_value(previous());
       } else if (match(TokenType::STRING)) {
-        key = std::get<std::string>(previous().value);
+        key = string_value(previous());
       } else {
         error("Expected property key");
         key = "__error__";
@@ -1010,7 +1046,7 @@ ast::ExpressionPtr Parser::parse_primary() {
 
   if (match(TokenType::STRING)) {
     return std::make_unique<ast::StringLiteralNode>(
-        std::get<std::string>(previous().value), previous().position);
+        string_value(previous()), previous().position);
   }
 
   if (match(TokenType::CHARACTER)) {
@@ -1026,7 +1062,7 @@ ast::ExpressionPtr Parser::parse_primary() {
 
   if (match(TokenType::IDENTIFIER)) {
     return std::make_unique<ast::IdentifierNode>(
-        std::get<std::string>(previous().value), previous().position);
+        string_value(previous()), previous().position);
   }
 
   // Handle parenthesized expressions
@@ -1225,7 +1261,7 @@ ast::StatementPtr Parser::parse_for_statement() {
 
   ast::ForLoopType loop_type;
   if (check(TokenType::IDENTIFIER) &&
-      std::get<std::string>(peek().value) == "in") {
+      string_value(peek()) == "in") {
     advance();  // consume 'in'
     loop_type = ast::ForLoopType::FOR_IN;
   } else {
@@ -1297,7 +1333,7 @@ ast::StatementPtr Parser::parse_break_statement() {
 
   std::optional<std::string> label;
   if (match(TokenType::IDENTIFIER)) {
-    label = std::get<std::string>(previous().value);
+    label = string_value(previous());
   }
 
   if (!config.require_semicolons) {
@@ -1314,7 +1350,7 @@ ast::StatementPtr Parser::parse_continue_statement() {
 
   std::optional<std::string> label;
   if (match(TokenType::IDENTIFIER)) {
-    label = std::get<std::string>(previous().value);
+    label = string_value(previous());
   }
 
   if (!config.require_semicolons) {
@@ -1558,8 +1594,12 @@ std::vector<std::unique_ptr<ast::DecoratorNode>> Parser::parse_decorators() {
   std::vector<std::unique_ptr<ast::DecoratorNode>> decorators;
 
   while (match(TokenType::AT)) {
-    Token name_token =
-        consume(TokenType::IDENTIFIER, "Expected decorator name");
+    Token name_token;
+    if (check(TokenType::IDENTIFIER) || check(TokenType::EXTERN)) {
+      name_token = advance();
+    } else {
+      name_token = consume(TokenType::IDENTIFIER, "Expected decorator name");
+    }
     auto decorator = std::make_unique<ast::DecoratorNode>(
         std::get<std::string>(name_token.value), name_token.position);
 
@@ -1808,96 +1848,6 @@ ast::DeclarationPtr Parser::parse_class_declaration() {
   return class_decl;
 }
 
-#if 0
-ast::DeclarationPtr Parser::parse_enum_declaration() {
-  Token enum_token = consume(TokenType::ENUM, "Expected 'enum'");
-
-  // Parse enum name
-  Token name_token = consume(TokenType::IDENTIFIER, "Expected enum name");
-  std::string name = std::get<std::string>(name_token.value);
-
-  auto enum_decl =
-      std::make_unique<ast::EnumDeclNode>(name, enum_token.position);
-
-  // Parse optional type parameters (EnumDeclNode doesn't have this field)
-  if (match(TokenType::LESS)) {
-    auto type_params = parse_type_parameter_list();
-    consume(TokenType::GREATER, "Expected '>' after type parameters");
-  }
-
-  // Parse enum body
-  consume(TokenType::LBRACE, "Expected '{' before enum body");
-
-  while (!check(TokenType::RBRACE) && !is_at_end()) {
-    // Parse variant
-    Token variant_name_token =
-        consume(TokenType::IDENTIFIER, "Expected variant name");
-    std::string variant_name = std::get<std::string>(variant_name_token.value);
-
-    auto variant = std::make_unique<ast::EnumVariantNode>(
-        variant_name, variant_name_token.position);
-
-    // Parse variant data (tuple or struct style)
-    if (match(TokenType::LPAREN)) {
-      // Tuple variant: Variant(Type1, Type2)
-      if (!check(TokenType::RPAREN)) {
-        do {
-          variant->associated_types.push_back(parse_type());
-        } while (match(TokenType::COMMA));
-      }
-      consume(TokenType::RPAREN, "Expected ')' after tuple fields");
-    } else if (match(TokenType::LBRACE)) {
-      // Struct variant: Variant { field1: Type1, field2: Type2 }
-      while (!check(TokenType::RBRACE) && !is_at_end()) {
-        Token field_name_token =
-            consume(TokenType::IDENTIFIER, "Expected field name");
-        std::string field_name = std::get<std::string>(field_name_token.value);
-
-        consume(TokenType::COLON, "Expected ':' after field name");
-        auto field_type = parse_type();
-
-        auto param = std::make_unique<ast::ParameterNode>(field_name, field_name_token.position);
-        param->parameter_type = std::move(field_type);
-        variant->parameters.push_back(std::move(param));
-
-        if (!check(TokenType::RBRACE)) {
-          if (!match(TokenType::COMMA)) {
-            break;
-          }
-        }
-      }
-      consume(TokenType::RBRACE, "Expected '}' after struct fields");
-    }
-
-    // Optional discriminant value
-    if (match(TokenType::ASSIGN)) {
-      variant->value = parse_expression_internal();
-    }
-
-    // EnumVariant is a struct, not a unique_ptr
-    ast::EnumVariant ev;
-    ev.name = variant->name;
-    ev.value = std::move(variant->value);
-    ev.associated_types = std::move(variant->associated_types);
-    ev.parameters = std::move(variant->parameters);
-    ev.position = variant->position;
-    enum_decl->variants.push_back(std::move(ev));
-
-    // Optional comma
-    if (!check(TokenType::RBRACE)) {
-      if (!match(TokenType::COMMA)) {
-        break;
-      }
-    }
-
-    skip_newlines();
-  }
-
-  consume(TokenType::RBRACE, "Expected '}' after enum body");
-
-  return enum_decl;
-}
-#endif
 
 ast::DeclarationPtr Parser::parse_trait_declaration() {
   Token trait_token = consume(TokenType::TRAIT, "Expected 'trait'");
@@ -1927,6 +1877,7 @@ ast::DeclarationPtr Parser::parse_trait_declaration() {
   consume(TokenType::LBRACE, "Expected '{' before trait body");
 
   while (!check(TokenType::RBRACE) && !is_at_end()) {
+    size_t loop_start_current = current;
     // Parse trait item (method signature, associated type, etc.)
     auto item = parse_trait_item();
     if (item) {
@@ -1934,6 +1885,13 @@ ast::DeclarationPtr Parser::parse_trait_declaration() {
     }
 
     skip_newlines();
+    if (current == loop_start_current && !is_at_end()) {
+      error(
+          "Parser made no progress in trait body; skipping token to avoid "
+          "infinite loop");
+      advance();
+      skip_newlines();
+    }
   }
 
   consume(TokenType::RBRACE, "Expected '}' after trait body");
@@ -1979,6 +1937,7 @@ ast::DeclarationPtr Parser::parse_impl_declaration() {
   consume(TokenType::LBRACE, "Expected '{' before impl body");
 
   while (!check(TokenType::RBRACE) && !is_at_end()) {
+    size_t loop_start_current = current;
     // Parse impl item (method, associated type, etc.)
     auto item = parse_impl_item();
     if (item) {
@@ -1986,6 +1945,13 @@ ast::DeclarationPtr Parser::parse_impl_declaration() {
     }
 
     skip_newlines();
+    if (current == loop_start_current && !is_at_end()) {
+      error(
+          "Parser made no progress in impl body; skipping token to avoid "
+          "infinite loop");
+      advance();
+      skip_newlines();
+    }
   }
 
   consume(TokenType::RBRACE, "Expected '}' after impl body");
@@ -1993,7 +1959,7 @@ ast::DeclarationPtr Parser::parse_impl_declaration() {
   return impl_decl;
 }
 
-ast::DeclarationPtr Parser::parse_function_declaration() {
+ast::DeclarationPtr Parser::parse_function_declaration(bool is_extern) {
   Token func_token = consume(TokenType::FUNCTION, "Expected 'function'");
 
   // Parse function name
@@ -2002,6 +1968,7 @@ ast::DeclarationPtr Parser::parse_function_declaration() {
 
   auto func_decl = std::make_unique<ast::FunctionDeclNode>(
       ast::FunctionKind::FUNCTION, name, func_token.position);
+  func_decl->is_external = is_extern;
 
   // Parse optional type parameters
   if (match(TokenType::LESS)) {
@@ -2037,7 +2004,7 @@ ast::DeclarationPtr Parser::parse_function_declaration() {
 
   // Parse optional throws clause or noexcept specification
   if (check(TokenType::IDENTIFIER)) {
-    std::string keyword = std::get<std::string>(peek().value);
+    std::string keyword = string_value(peek());
 
     if (keyword == "throws") {
       advance();  // consume 'throws'
@@ -2062,7 +2029,16 @@ ast::DeclarationPtr Parser::parse_function_declaration() {
   }
 
   // Parse function body
-  if (match(TokenType::ASSIGN)) {
+  if (is_extern) {
+    // extern declarations have no body; they end at the return type
+    // (or an optional semicolon).
+    if (check(TokenType::LBRACE)) {
+      error("extern function '" + name + "' cannot have a body; "
+            "extern declarations must end after the signature");
+      synchronize();
+    }
+    match(TokenType::SEMICOLON);  // Optional semicolon
+  } else if (match(TokenType::ASSIGN)) {
     // Expression body: function name() = expression
     auto expr = parse_expression_internal();
     auto block = std::make_unique<ast::BlockStmtNode>(expr->position);
@@ -2122,7 +2098,7 @@ ast::DeclarationPtr Parser::parse_def_declaration() {
 
   // Parse optional throws clause or noexcept specification
   if (check(TokenType::IDENTIFIER)) {
-    std::string keyword = std::get<std::string>(peek().value);
+    std::string keyword = string_value(peek());
 
     if (keyword == "throws") {
       advance();  // consume 'throws'
@@ -2153,220 +2129,7 @@ ast::DeclarationPtr Parser::parse_def_declaration() {
   return std::move(func_decl);
 }
 
-#if 0
-ast::DeclarationPtr Parser::parse_class_declaration() {
-  Token class_token = consume(TokenType::CLASS, "Expected 'class'");
-  Token name_token = consume(TokenType::IDENTIFIER, "Expected class name");
-  std::string name = std::get<std::string>(name_token.value);
 
-  auto class_decl =
-      std::make_unique<ast::ClassDeclNode>(name, class_token.position);
-
-  // Parse optional type parameters
-  if (match(TokenType::LESS)) {
-    do {
-      Token type_param_token =
-          consume(TokenType::IDENTIFIER, "Expected type parameter name");
-      auto type_param = std::make_unique<ast::TypeParameterNode>(
-          std::get<std::string>(type_param_token.value),
-          type_param_token.position);
-
-      // Parse optional constraints
-      if (match(TokenType::COLON)) {
-        do {
-          type_param->bounds.push_back(parse_type());
-        } while (match(TokenType::PLUS));
-      }
-
-      class_decl->type_parameters.push_back(std::move(type_param));
-    } while (match(TokenType::COMMA));
-
-    consume(TokenType::GREATER, "Expected '>' after type parameters");
-  }
-
-  // Parse optional inheritance
-  if (check(TokenType::IDENTIFIER) &&
-      std::get<std::string>(peek().value) == "extends") {
-    advance();  // consume 'extends'
-    do {
-      Token base_name_token =
-          consume(TokenType::IDENTIFIER, "Expected base class name");
-      std::string base_name = std::get<std::string>(base_name_token.value);
-      class_decl->base_classes.emplace_back(base_name);
-    } while (match(TokenType::COMMA));
-  }
-
-  // Parse optional interface implementations
-  if (check(TokenType::IDENTIFIER) &&
-      std::get<std::string>(peek().value) == "implements") {
-    advance();  // consume 'implements'
-    do {
-      Token interface_name_token =
-          consume(TokenType::IDENTIFIER, "Expected interface name");
-      std::string interface_name =
-          std::get<std::string>(interface_name_token.value);
-      class_decl->implemented_interfaces.push_back(interface_name);
-    } while (match(TokenType::COMMA));
-  }
-
-  // Parse class body
-  consume(TokenType::LBRACE, "Expected '{' after class header");
-
-  while (!check(TokenType::RBRACE) && !is_at_end()) {
-    skip_newlines();
-    if (check(TokenType::RBRACE))
-      break;
-
-    // Parse access modifier
-    ast::AccessModifier access = ast::AccessModifier::PUBLIC;
-    if (match(TokenType::PRIVATE)) {
-      access = ast::AccessModifier::PRIVATE;
-    } else if (match(TokenType::PROTECTED)) {
-      access = ast::AccessModifier::PROTECTED;
-    } else if (match(TokenType::PUBLIC)) {
-      access = ast::AccessModifier::PUBLIC;
-    }
-
-    // Parse member modifiers
-    bool is_static = match(TokenType::STATIC);
-    bool is_virtual = match(TokenType::VIRTUAL);
-    bool is_override = match(TokenType::OVERRIDE);
-    bool is_final = match(TokenType::FINAL);
-    bool is_abstract = match(TokenType::ABSTRACT);
-
-    // Parse member declaration
-    if (check(TokenType::FUNCTION) || check(TokenType::DEF)) {
-      // Method declaration
-      auto method = (check(TokenType::FUNCTION)) ? parse_function_declaration()
-                                                 : parse_def_declaration();
-      if (method) {
-        auto func_decl = static_cast<ast::FunctionDeclNode*>(method.get());
-        func_decl->access = access;
-        func_decl->is_static = is_static;
-        func_decl->is_virtual = is_virtual;
-        func_decl->is_override = is_override;
-        func_decl->is_final = is_final;
-        func_decl->is_abstract = is_abstract;
-        class_decl->members.push_back(std::move(method));
-      }
-    } else if (check(TokenType::LET) || check(TokenType::CONST) ||
-               check(TokenType::VAR)) {
-      // Field declaration
-      auto field = parse_variable_declaration();
-      if (field) {
-        auto var_decl = static_cast<ast::VariableDeclNode*>(field.get());
-        var_decl->is_static = is_static;
-        class_decl->members.push_back(std::move(field));
-      }
-    } else {
-      error("Expected class member declaration");
-      synchronize();
-    }
-
-    skip_newlines();
-  }
-
-  consume(TokenType::RBRACE, "Expected '}' after class body");
-  return std::move(class_decl);
-}
-#endif
-
-#if 0
-ast::DeclarationPtr Parser::parse_struct_declaration() {
-  Token struct_token = consume(TokenType::STRUCT, "Expected 'struct'");
-  Token name_token = consume(TokenType::IDENTIFIER, "Expected struct name");
-  std::string name = std::get<std::string>(name_token.value);
-
-  auto struct_decl =
-      std::make_unique<ast::StructDeclNode>(name, struct_token.position);
-
-  // Parse optional type parameters
-  if (match(TokenType::LESS)) {
-    do {
-      Token type_param_token =
-          consume(TokenType::IDENTIFIER, "Expected type parameter name");
-      auto type_param = std::make_unique<ast::TypeParameterNode>(
-          std::get<std::string>(type_param_token.value),
-          type_param_token.position);
-
-      // Parse optional constraints
-      if (match(TokenType::COLON)) {
-        do {
-          type_param->bounds.push_back(parse_type());
-        } while (match(TokenType::PLUS));
-      }
-
-      struct_decl->type_parameters.push_back(std::move(type_param));
-    } while (match(TokenType::COMMA));
-
-    consume(TokenType::GREATER, "Expected '>' after type parameters");
-  }
-
-  // Parse optional base structs
-  if (check(TokenType::IDENTIFIER) &&
-      std::get<std::string>(peek().value) == "extends") {
-    advance();  // consume 'extends'
-    do {
-      Token base_name_token =
-          consume(TokenType::IDENTIFIER, "Expected base struct name");
-      std::string base_name = std::get<std::string>(base_name_token.value);
-      struct_decl->base_structs.emplace_back(base_name);
-    } while (match(TokenType::COMMA));
-  }
-
-  // Parse struct body
-  consume(TokenType::LBRACE, "Expected '{' after struct header");
-
-  while (!check(TokenType::RBRACE) && !is_at_end()) {
-    skip_newlines();
-    if (check(TokenType::RBRACE))
-      break;
-
-    // Parse access modifier (structs default to public)
-    ast::AccessModifier access = ast::AccessModifier::PUBLIC;
-    if (match(TokenType::PRIVATE)) {
-      access = ast::AccessModifier::PRIVATE;
-    } else if (match(TokenType::PROTECTED)) {
-      access = ast::AccessModifier::PROTECTED;
-    } else if (match(TokenType::PUBLIC)) {
-      access = ast::AccessModifier::PUBLIC;
-    }
-
-    // Parse member modifiers
-    bool is_static = match(TokenType::STATIC);
-
-    // Parse member declaration
-    if (check(TokenType::FUNCTION) || check(TokenType::DEF)) {
-      // Method declaration
-      auto method = (check(TokenType::FUNCTION)) ? parse_function_declaration()
-                                                 : parse_def_declaration();
-      if (method) {
-        auto func_decl = static_cast<ast::FunctionDeclNode*>(method.get());
-        func_decl->access = access;
-        func_decl->is_static = is_static;
-        struct_decl->members.push_back(std::move(method));
-      }
-    } else if (check(TokenType::LET) || check(TokenType::CONST) ||
-               check(TokenType::VAR)) {
-      // Field declaration
-      auto field = parse_variable_declaration();
-      if (field) {
-        auto var_decl = static_cast<ast::VariableDeclNode*>(field.get());
-        var_decl->is_static = is_static;
-        struct_decl->members.push_back(std::move(field));
-      }
-    } else {
-      error("Expected struct member declaration");
-      synchronize();
-    }
-
-    skip_newlines();
-  }
-
-  consume(TokenType::RBRACE, "Expected '}' after struct body");
-  return std::move(struct_decl);
-}
-#endif
 
 ast::DeclarationPtr Parser::parse_interface_declaration() {
   Token interface_token = consume(TokenType::INTERFACE, "Expected 'interface'");
@@ -2400,7 +2163,7 @@ ast::DeclarationPtr Parser::parse_interface_declaration() {
 
   // Parse optional extended interfaces
   if (check(TokenType::IDENTIFIER) &&
-      std::get<std::string>(peek().value) == "extends") {
+      string_value(peek()) == "extends") {
     advance();  // consume 'extends'
     do {
       Token extended_name_token =
@@ -2510,7 +2273,7 @@ ast::DeclarationPtr Parser::parse_import_declaration() {
 
       std::string alias = import_name;
       if (check(TokenType::IDENTIFIER) &&
-          std::get<std::string>(peek().value) == "as") {
+          string_value(peek()) == "as") {
         advance();  // consume 'as'
         Token alias_token =
             consume(TokenType::IDENTIFIER, "Expected alias name");
@@ -2524,7 +2287,7 @@ ast::DeclarationPtr Parser::parse_import_declaration() {
   } else if (match(TokenType::MULTIPLY)) {
     // Wildcard import: import * as name from "module"
     if (check(TokenType::IDENTIFIER) &&
-        std::get<std::string>(peek().value) == "as") {
+        string_value(peek()) == "as") {
       advance();  // consume 'as'
     } else {
       error("Expected 'as' after '*' in import");
@@ -2560,7 +2323,7 @@ ast::DeclarationPtr Parser::parse_export_declaration() {
       std::make_unique<ast::ExportDeclNode>(export_token.position);
 
   if (check(TokenType::IDENTIFIER) &&
-      std::get<std::string>(peek().value) == "default") {
+      string_value(peek()) == "default") {
     advance();  // consume 'default'
     // Default export: export default expression
     export_decl->is_default_export = true;
@@ -2584,7 +2347,7 @@ ast::DeclarationPtr Parser::parse_export_declaration() {
 
       std::string alias = export_name;
       if (check(TokenType::IDENTIFIER) &&
-          std::get<std::string>(peek().value) == "as") {
+          string_value(peek()) == "as") {
         advance();  // consume 'as'
         Token alias_token =
             consume(TokenType::IDENTIFIER, "Expected alias name");
@@ -2661,213 +2424,6 @@ ast::DeclarationPtr Parser::parse_module_declaration() {
 // Statement Parsing Implementation
 // ============================================================================
 
-#if 0
-ast::StatementPtr Parser::parse_unless_statement() {
-  Token unless_token = consume(TokenType::UNLESS, "Expected 'unless'");
-
-  // Parse condition (note: unless is the opposite of if)
-  auto condition = parse_expression_internal();
-
-  // Parse then body
-  auto then_body = std::unique_ptr<ast::BlockStmtNode>(
-      static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-
-  // Optional else clause
-  std::unique_ptr<ast::BlockStmtNode> else_body = nullptr;
-  if (match(TokenType::ELSE)) {
-    else_body = std::unique_ptr<ast::BlockStmtNode>(
-        static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-  }
-
-  // Create if statement with negated condition (unless x = if !x)
-  auto negated_condition = std::make_unique<ast::UnaryOpNode>(
-      ast::UnaryOperator::NOT, std::move(condition), unless_token.position);
-
-  auto if_stmt = std::make_unique<ast::IfStmtNode>(std::move(negated_condition),
-                                                   std::move(then_body),
-                                                   unless_token.position);
-
-  if (else_body) {
-    if_stmt->else_body = std::move(else_body);
-  }
-
-  return std::move(if_stmt);
-}
-
-ast::StatementPtr Parser::parse_loop_statement() {
-  Token loop_token = consume(TokenType::LOOP, "Expected 'loop'");
-
-  // Optional label
-  std::optional<std::string> label;
-  if (check(TokenType::IDENTIFIER) && peek_ahead(1).type == TokenType::COLON) {
-    Token label_token = advance();
-    label = std::get<std::string>(label_token.value);
-    consume(TokenType::COLON, "Expected ':' after loop label");
-  }
-
-  // Parse loop body
-  auto body = std::unique_ptr<ast::BlockStmtNode>(
-      static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-
-  auto loop_stmt =
-      std::make_unique<ast::LoopStmtNode>(std::move(body), loop_token.position);
-  loop_stmt->label = label;
-
-  return std::move(loop_stmt);
-}
-
-ast::StatementPtr Parser::parse_if_statement() {
-  Token if_token = consume(TokenType::IF, "Expected 'if'");
-
-  // Parse condition
-  auto condition = parse_expression_internal();
-
-  // Parse then body
-  auto then_body = std::unique_ptr<ast::BlockStmtNode>(
-      static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-
-  auto if_stmt = std::make_unique<ast::IfStmtNode>(
-      std::move(condition), std::move(then_body), if_token.position);
-
-  // Parse optional else if clauses
-  while (match(TokenType::ELSE) && check(TokenType::IF)) {
-    advance();  // consume 'if'
-
-    auto elif_condition = parse_expression_internal();
-    auto elif_body = std::unique_ptr<ast::BlockStmtNode>(
-        static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-
-    ast::ElseIf elif (std::move(elif_condition), std::move(elif_body));
-    if_stmt->else_if_clauses.push_back(std::move(elif));
-  }
-
-  // Parse optional else clause
-  if (previous().type == TokenType::ELSE && !check(TokenType::IF)) {
-    // We already consumed 'else' in the while loop condition
-    if_stmt->else_body = std::unique_ptr<ast::BlockStmtNode>(
-        static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-  } else if (match(TokenType::ELSE)) {
-    // Fresh else clause
-    if_stmt->else_body = std::unique_ptr<ast::BlockStmtNode>(
-        static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-  }
-
-  return std::move(if_stmt);
-}
-
-ast::StatementPtr Parser::parse_for_statement() {
-  Token for_token = consume(TokenType::FOR, "Expected 'for'");
-
-  // Parse iterator variable
-  Token var_token =
-      consume(TokenType::IDENTIFIER, "Expected iterator variable");
-  std::string iterator_var = std::get<std::string>(var_token.value);
-
-  consume(TokenType::IN, "Expected 'in' after iterator variable");
-
-  // Parse iterable expression
-  auto iterable = parse_expression_internal();
-
-  // Parse loop body
-  auto body = std::unique_ptr<ast::BlockStmtNode>(
-      static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-
-  auto for_stmt = std::make_unique<ast::ForStmtNode>(
-      iterator_var, std::move(iterable), std::move(body), for_token.position);
-
-  return std::move(for_stmt);
-}
-
-ast::StatementPtr Parser::parse_while_statement() {
-  Token while_token = consume(TokenType::WHILE, "Expected 'while'");
-
-  // Parse condition
-  auto condition = parse_expression_internal();
-
-  // Parse loop body
-  auto body = std::unique_ptr<ast::BlockStmtNode>(
-      static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-
-  auto while_stmt = std::make_unique<ast::WhileStmtNode>(
-      std::move(condition), std::move(body), while_token.position);
-
-  return std::move(while_stmt);
-}
-
-ast::StatementPtr Parser::parse_return_statement() {
-  Token return_token = consume(TokenType::RETURN, "Expected 'return'");
-
-  // Optional return value
-  ast::ExpressionPtr value = nullptr;
-  if (!check(TokenType::SEMICOLON) && !check(TokenType::NEWLINE) &&
-      !is_at_end()) {
-    value = parse_expression_internal();
-  }
-
-  auto return_stmt = std::make_unique<ast::ReturnStmtNode>(
-      std::move(value), return_token.position);
-
-  // Optional semicolon
-  match(TokenType::SEMICOLON);
-
-  return std::move(return_stmt);
-}
-
-ast::StatementPtr Parser::parse_break_statement() {
-  Token break_token = consume(TokenType::BREAK, "Expected 'break'");
-
-  // Optional label
-  std::optional<std::string> label;
-  if (check(TokenType::IDENTIFIER)) {
-    Token label_token = advance();
-    label = std::get<std::string>(label_token.value);
-  }
-
-  auto break_stmt = std::make_unique<ast::BreakStmtNode>(break_token.position);
-  break_stmt->label = label;
-
-  // Optional semicolon
-  match(TokenType::SEMICOLON);
-
-  return std::move(break_stmt);
-}
-
-ast::StatementPtr Parser::parse_continue_statement() {
-  Token continue_token = consume(TokenType::CONTINUE, "Expected 'continue'");
-
-  // Optional label
-  std::optional<std::string> label;
-  if (check(TokenType::IDENTIFIER)) {
-    Token label_token = advance();
-    label = std::get<std::string>(label_token.value);
-  }
-
-  auto continue_stmt =
-      std::make_unique<ast::ContinueStmtNode>(continue_token.position);
-  continue_stmt->label = label;
-
-  // Optional semicolon
-  match(TokenType::SEMICOLON);
-
-  return std::move(continue_stmt);
-}
-
-ast::StatementPtr Parser::parse_throw_statement() {
-  Token throw_token = consume(TokenType::THROW, "Expected 'throw'");
-
-  // Parse exception expression
-  auto exception = parse_expression_internal();
-
-  auto throw_stmt = std::make_unique<ast::ThrowStmtNode>(std::move(exception),
-                                                         throw_token.position);
-
-  // Optional semicolon
-  match(TokenType::SEMICOLON);
-
-  return std::move(throw_stmt);
-}
-
-#endif
 
 ast::StatementPtr Parser::parse_match_statement() {
   Token match_token = consume(TokenType::MATCH, "Expected 'match'");
@@ -2994,11 +2550,12 @@ ast::TypeNodePtr Parser::parse_type_annotation() {
 }
 
 ast::TypeNodePtr Parser::parse_primary_type() {
+  RecursionGuard scope(*this);
   if (match(TokenType::AMPERSAND)) {
     Position ref_pos = previous().position;
     bool is_mut = false;
     if (check(TokenType::IDENTIFIER) &&
-        std::get<std::string>(peek().value) == "mut") {
+        string_value(peek()) == "mut") {
       advance();
       is_mut = true;
     }
@@ -3064,7 +2621,7 @@ ast::TypeNodePtr Parser::parse_primary_type() {
 
   // Simple type or generic type
   if (match(TokenType::IDENTIFIER)) {
-    std::string name = std::get<std::string>(previous().value);
+    std::string name = string_value(previous());
     Position pos = previous().position;
 
     // Check for generic type arguments
@@ -3232,7 +2789,7 @@ ast::PatternPtr Parser::parse_or_pattern() {
 ast::PatternPtr Parser::parse_primary_pattern() {
   // Wildcard pattern
   if (check(TokenType::IDENTIFIER) &&
-      std::get<std::string>(peek().value) == "_") {
+      string_value(peek()) == "_") {
     advance();  // consume '_'
     return std::make_unique<ast::WildcardPatternNode>(previous().position);
   }
@@ -3255,7 +2812,7 @@ ast::PatternPtr Parser::parse_primary_pattern() {
   if (match(TokenType::STRING)) {
     return std::make_unique<ast::LiteralPatternNode>(
         std::make_unique<ast::StringLiteralNode>(
-            std::get<std::string>(previous().value), previous().position),
+            string_value(previous()), previous().position),
         previous().position);
   }
 
@@ -3274,7 +2831,7 @@ ast::PatternPtr Parser::parse_primary_pattern() {
 
   // Identifier pattern (variable binding or enum variant)
   if (match(TokenType::IDENTIFIER)) {
-    std::string name = std::get<std::string>(previous().value);
+    std::string name = string_value(previous());
     Position pos = previous().position;
 
     // Check if it's a tuple-style enum variant: Variant(pattern, ...)
@@ -3329,385 +2886,6 @@ ast::PatternPtr Parser::parse_primary_pattern() {
 }
 
 // DESTRUCTURING ASSIGNMENT - COMMENTED OUT (not declared in parser.hpp)
-#if 0
-ast::StatementPtr Parser::parse_destructuring_declaration() {
-  Position start_pos = peek().position;
-  bool is_const = match(TokenType::CONST);
-  if (!is_const) consume(TokenType::LET, "Expected 'let' or 'const'");
-  
-  // Tuple: let (x, y) = ...
-  if (check(TokenType::LPAREN)) {
-    return parse_tuple_destructuring(is_const, start_pos);
-  }
-  // Object: let { name, age } = ...
-  if (check(TokenType::LBRACE)) {
-    return parse_object_destructuring(is_const, start_pos);
-  }
-  // Array: let [first, second] = ...
-  if (check(TokenType::LBRACKET)) {
-    return parse_array_destructuring(is_const, start_pos);
-  }
-  
-  // Regular variable declaration
-  Token name_token = consume(TokenType::IDENTIFIER, "Expected variable name");
-  auto var_decl = std::make_unique<ast::VariableDeclNode>(name_token.position);
-  var_decl->name = std::get<std::string>(name_token.value);
-  var_decl->is_const = is_const;
-  
-  if (match(TokenType::COLON)) {
-    var_decl->type_annotation = parse_type();
-  }
-  if (match(TokenType::ASSIGN)) {
-    var_decl->initializer = parse_expression_internal();
-  }
-  return std::move(var_decl);
-}
-
-ast::StatementPtr Parser::parse_tuple_destructuring(bool is_const, Position start_pos) {
-  consume(TokenType::LPAREN, "Expected '('");
-  
-  auto tuple_node = std::make_unique<ast::TupleDestructuringNode>(start_pos);
-  tuple_node->is_const = is_const;
-  
-  while (!check(TokenType::RPAREN) && !is_at_end()) {
-    if (match(TokenType::MULTIPLY)) {  // *rest
-      tuple_node->has_rest = true;
-      Token rest_token = consume(TokenType::IDENTIFIER, "Expected rest variable name");
-      tuple_node->rest_name = std::get<std::string>(rest_token.value);
-      break;
-    }
-    Token name = consume(TokenType::IDENTIFIER, "Expected variable name");
-    tuple_node->names.push_back(std::get<std::string>(name.value));
-    if (!check(TokenType::RPAREN)) consume(TokenType::COMMA, "Expected ','");
-  }
-  consume(TokenType::RPAREN, "Expected ')'");
-  consume(TokenType::ASSIGN, "Expected '='");
-  
-  tuple_node->initializer = parse_expression_internal();
-  return std::move(tuple_node);
-}
-
-ast::StatementPtr Parser::parse_object_destructuring(bool is_const, Position start_pos) {
-  consume(TokenType::LBRACE, "Expected '{'");
-  
-  auto object_node = std::make_unique<ast::ObjectDestructuringNode>(start_pos);
-  object_node->is_const = is_const;
-  
-  while (!check(TokenType::RBRACE) && !is_at_end()) {
-    Token prop = consume(TokenType::IDENTIFIER, "Expected property name");
-    std::string property_name = std::get<std::string>(prop.value);
-    std::string binding_name = property_name;
-    
-    // Support renaming: { name: userName }
-    if (match(TokenType::COLON)) {
-      Token binding = consume(TokenType::IDENTIFIER, "Expected binding name");
-      binding_name = std::get<std::string>(binding.value);
-    }
-    
-    object_node->properties.emplace_back(property_name, binding_name);
-    if (!check(TokenType::RBRACE)) consume(TokenType::COMMA, "Expected ','");
-  }
-  consume(TokenType::RBRACE, "Expected '}'");
-  consume(TokenType::ASSIGN, "Expected '='");
-  
-  object_node->initializer = parse_expression_internal();
-  return std::move(object_node);
-}
-
-ast::StatementPtr Parser::parse_array_destructuring(bool is_const, Position start_pos) {
-  consume(TokenType::LBRACKET, "Expected '['");
-  
-  auto array_node = std::make_unique<ast::ArrayDestructuringNode>(start_pos);
-  array_node->is_const = is_const;
-  
-  while (!check(TokenType::RBRACKET) && !is_at_end()) {
-    if (match(TokenType::SPREAD)) {  // ...rest
-      array_node->has_rest = true;
-      Token rest = consume(TokenType::IDENTIFIER, "Expected rest variable name");
-      array_node->rest_name = std::get<std::string>(rest.value);
-      break;
-    }
-    if (check(TokenType::COMMA)) {
-      array_node->names.push_back("");  // Skip element
-      advance();
-      continue;
-    }
-    Token name = consume(TokenType::IDENTIFIER, "Expected variable name");
-    array_node->names.push_back(std::get<std::string>(name.value));
-    if (!check(TokenType::RBRACKET)) consume(TokenType::COMMA, "Expected ','");
-  }
-  consume(TokenType::RBRACKET, "Expected ']'");
-  consume(TokenType::ASSIGN, "Expected '='");
-  
-  array_node->initializer = parse_expression_internal();
-  return std::move(array_node);
-}
-
-// 2. ASYNC/AWAIT PARSING
-ast::DeclPtr Parser::parse_async_function() {
-  consume(TokenType::ASYNC, "Expected 'async'");
-  Token func_token = consume(TokenType::FUNCTION, "Expected 'function'");
-  Token name_token = consume(TokenType::IDENTIFIER, "Expected function name");
-  
-  auto func = std::make_unique<ast::FunctionDeclNode>(func_token.position);
-  func->name = std::get<std::string>(name_token.value);
-  
-  // Parse parameters
-  consume(TokenType::LPAREN, "Expected '('");
-  if (!check(TokenType::RPAREN)) {
-    func->parameters = parse_parameter_list();
-  }
-  consume(TokenType::RPAREN, "Expected ')'");
-  
-  // Parse return type
-  if (match(TokenType::ARROW)) {
-    func->return_type = parse_type();
-  }
-  
-  // Parse body
-  state.in_async_context = true;
-  func->body = std::unique_ptr<ast::BlockStmtNode>(
-      static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
-  state.in_async_context = false;
-  
-  return std::move(func);
-}
-
-ast::ExprPtr Parser::parse_await_expression() {
-  Token await_token = consume(TokenType::AWAIT, "Expected 'await'");
-  
-  if (!state.in_async_context) {
-    error("'await' can only be used in async functions");
-  }
-  
-  auto await_expr = std::make_unique<ast::UnaryOpNode>(await_token.position);
-  await_expr->op = ast::UnaryOperator::AWAIT;
-  await_expr->operand = parse_unary();
-  
-  return std::move(await_expr);
-}
-
-#if 0
-// 3. NAMED IMPORTS
-ast::DeclPtr Parser::parse_import_declaration() {
-  Token import_token = consume(TokenType::IMPORT, "Expected 'import'");
-  auto import_decl =
-      std::make_unique<ast::ImportDeclNode>(import_token.position);
-  
-  // Named imports: import { x, y } from "module"
-  if (match(TokenType::LBRACE)) {
-    while (!check(TokenType::RBRACE) && !is_at_end()) {
-      Token name = consume(TokenType::IDENTIFIER, "Expected import name");
-      std::string import_name = std::get<std::string>(name.value);
-      std::string alias = import_name;
-      
-      if (match(TokenType::AS)) {
-        Token alias_token = consume(TokenType::IDENTIFIER, "Expected alias");
-        alias = std::get<std::string>(alias_token.value);
-      }
-      
-      // Store in import_decl (simplified)
-      if (!check(TokenType::RBRACE))
-        consume(TokenType::COMMA, "Expected ','");
-    }
-    consume(TokenType::RBRACE, "Expected '}'");
-    consume(TokenType::FROM, "Expected 'from'");
-    Token module = consume(TokenType::STRING, "Expected module path");
-    import_decl->module_path = std::get<std::string>(module.value);
-  }
-  // Namespace: import * as Name from "module"
-  else if (match(TokenType::MULTIPLY)) {
-    consume(TokenType::AS, "Expected 'as'");
-    Token alias = consume(TokenType::IDENTIFIER, "Expected alias");
-    consume(TokenType::FROM, "Expected 'from'");
-    Token module = consume(TokenType::STRING, "Expected module path");
-    import_decl->module_path = std::get<std::string>(module.value);
-  }
-  // Simple: import module
-  else {
-    Token module = consume(TokenType::IDENTIFIER, "Expected module name");
-    import_decl->module_path = std::get<std::string>(module.value);
-  }
-  
-  return std::move(import_decl);
-}
-#endif
-
-// 4. DECORATORS/ATTRIBUTES
-std::vector<std::string> Parser::parse_decorators() {
-  std::vector<std::string> decorators;
-  
-  while (match(TokenType::AT)) {  // @decorator
-    Token decorator = consume(TokenType::IDENTIFIER, "Expected decorator name");
-    decorators.push_back(std::get<std::string>(decorator.value));
-    
-    // Optional arguments: @decorator(args)
-    if (match(TokenType::LPAREN)) {
-      // Parse decorator arguments as expressions
-      parse_decorator_arguments();
-    }
-  }
-  
-  return decorators;
-}
-
-std::vector<std::string> Parser::parse_attributes() {
-  std::vector<std::string> attributes;
-  
-  while (match(TokenType::HASH)) {  // #[attribute]
-    consume(TokenType::LBRACKET, "Expected '['");
-    Token attr = consume(TokenType::IDENTIFIER, "Expected attribute name");
-    attributes.push_back(std::get<std::string>(attr.value));
-    
-    // Optional parameters: #[attribute(params)]
-    if (match(TokenType::LPAREN)) {
-      // Parse attribute parameters as expressions
-      parse_attribute_parameters();
-    }
-    
-    consume(TokenType::RBRACKET, "Expected ']'");
-  }
-  
-  return attributes;
-}
-
-// 5. RESULT TYPES
-TypeNodePtr Parser::parse_result_type() {
-  Position start_pos = peek().position;
-  
-  // Result<T, E>
-  consume(TokenType::IDENTIFIER, "Expected 'Result'");
-  consume(TokenType::LESS, "Expected '<'");
-  
-  auto ok_type = parse_type();
-  consume(TokenType::COMMA, "Expected ','");
-  auto error_type = parse_type();
-  
-  consume(TokenType::GREATER, "Expected '>'");
-  
-  return std::make_unique<ast::ResultTypeNode>(
-      std::move(ok_type), std::move(error_type), start_pos);
-}
-
-// 6. NULLABLE TYPES
-TypeNodePtr Parser::parse_nullable_type() {
-  auto base_type = parse_base_type();
-  
-  // Type?
-  if (match(TokenType::QUESTION)) {
-    Position pos = previous().position;
-    return std::make_unique<ast::OptionalTypeNode>(std::move(base_type), pos);
-  }
-  
-  return base_type;
-}
-
-// 7. TRY OPERATOR (?)
-ast::ExprPtr Parser::parse_try_operator() {
-  auto expr = parse_postfix();
-  
-  // expr?
-  if (match(TokenType::QUESTION)) {
-    auto try_op = std::make_unique<ast::UnaryOpNode>(previous().position);
-    try_op->op = ast::UnaryOperator::TRY;
-    try_op->operand = std::move(expr);
-    return std::move(try_op);
-  }
-  
-  return expr;
-}
-
-// 8. NULL COALESCE (??)
-ast::ExprPtr Parser::parse_null_coalesce() {
-  auto left = parse_logical_or();
-  
-  // expr ?? default
-  if (match(TokenType::NULL_COALESCE)) {
-    auto right = parse_logical_or();
-    auto binary = std::make_unique<ast::BinaryOpNode>(left->position);
-    binary->op = ast::BinaryOperator::NULL_COALESCE;
-    binary->left = std::move(left);
-    binary->right = std::move(right);
-    return std::move(binary);
-  }
-  
-  return left;
-}
-
-// 9-14. HELPER FUNCTIONS FOR PATTERN MATCHING WITH GUARDS AND RANGES
-
-// Parse pattern with guard: pattern if condition
-ast::PatternPtr Parser::parse_pattern_with_guard() {
-  auto pattern = parse_pattern();
-  
-  // Optional guard: if condition
-  if (match(TokenType::IF)) {
-    // Parse guard expression and create GuardPatternNode
-    auto guard_expr = parse_expression_internal();
-    
-    // Create guard pattern that wraps the base pattern
-    auto guard_pattern = std::make_unique<ast::GuardPatternNode>(
-        std::move(pattern), std::move(guard_expr), guard_expr->position);
-    
-    return std::move(guard_pattern);
-  }
-  
-  return pattern;
-}
-
-// Parse range pattern: 1..10 or 1..<10
-ast::PatternPtr Parser::parse_range_pattern() {
-  Position start_pos = peek().position;
-  auto start_expr = parse_primary();
-  
-  bool is_inclusive = true;
-  if (match(TokenType::RANGE_INCLUSIVE)) {  // ..
-    is_inclusive = true;
-  } else if (match(TokenType::RANGE_EXCLUSIVE)) {  // ..<
-    is_inclusive = false;
-  } else {
-    error("Expected range operator");
-    return std::make_unique<ast::WildcardPatternNode>(get_current_position());
-  }
-  
-  auto end_expr = parse_primary();
-  
-  return std::make_unique<ast::RangePatternNode>(
-      std::move(start_expr), std::move(end_expr), is_inclusive, start_pos);
-}
-
-// Safe navigation: obj?.method()
-ast::ExprPtr Parser::parse_safe_navigation() {
-  auto object = parse_primary();
-  
-  while (match(TokenType::SAFE_NAVIGATION)) {  // ?.
-    Position safe_pos = previous().position;
-    Token member = consume(TokenType::IDENTIFIER, "Expected member name");
-    
-    // Create safe navigation member access
-    auto access = std::make_unique<ast::MemberAccessNode>(
-        std::move(object),
-        std::get<std::string>(member.value),
-        false,  // not computed
-        safe_pos);
-    access->is_safe_navigation = true;  // Mark as safe navigation
-    
-    // Optional method call: obj?.method()
-    if (match(TokenType::LPAREN)) {
-      auto call = std::make_unique<ast::CallNode>(std::move(access), previous().position);
-      if (!check(TokenType::RPAREN)) {
-        call->arguments = parse_argument_list();
-      }
-      consume(TokenType::RPAREN, "Expected ')'");
-      object = std::move(call);
-    } else {
-      object = std::move(access);
-    }
-  }
-  
-  return object;
-}
-#endif  // End of commented out parser functions
 
 // ============================================================================
 // Decorator and Attribute Attachment

@@ -144,9 +144,33 @@ class Parser {
   void synchronize();
   bool should_continue_parsing() const;
 
+  // Safe token value access. Instead of throwing std::bad_variant_access when a
+  // token (e.g. an INVALID token created from an anonymous source) does not
+  // hold a string value, these helpers throw a recoverable ParseError with a
+  // useful diagnostic, or fall back to the lexeme when available.
+  const std::string& string_value(const Token& token) const;
+  std::string string_value_copy(const Token& token) const;
+
   // Recursion depth management
   void enter_recursion();
   void exit_recursion();
+
+  // RAII guard that increments the recursion counter on construction and
+  // decrements it on destruction, so that every nested expression/declaration
+  // parser call is protected against unbounded native stack recursion.
+  class RecursionGuard {
+  public:
+    explicit RecursionGuard(Parser& parser) : parser_(parser) {
+      parser_.enter_recursion();
+    }
+    ~RecursionGuard() { parser_.exit_recursion(); }
+
+    RecursionGuard(const RecursionGuard&) = delete;
+    RecursionGuard& operator=(const RecursionGuard&) = delete;
+
+  private:
+    Parser& parser_;
+  };
 
   // PROGRAM AND DECLARATION PARSING
 
@@ -162,7 +186,7 @@ class Parser {
   ast::DeclarationPtr parse_auto_declaration();
 
   // Function declarations
-  ast::DeclarationPtr parse_function_declaration();
+  ast::DeclarationPtr parse_function_declaration(bool is_extern = false);
   ast::DeclarationPtr parse_def_declaration();
   ast::DeclarationPtr parse_method_declaration();
   ast::DeclarationPtr parse_constructor_declaration();
