@@ -3,10 +3,21 @@
 
 #pragma once
 
-#define SIVERT_VERSION_MAJOR 0
-#define SIVERT_VERSION_MINOR 1
+// Version macros come from the CMake-generated header when building from a
+// configured tree. Non-CMake consumers fall back to the defaults below.
+#if defined(__has_include)
+#  if __has_include("version.hpp")
+#    include "version.hpp"
+#    define SIVERT_HAS_GENERATED_VERSION 1
+#  endif
+#endif
+
+#ifndef SIVERT_HAS_GENERATED_VERSION
+#define SIVERT_VERSION_MAJOR 1
+#define SIVERT_VERSION_MINOR 0
 #define SIVERT_VERSION_PATCH 0
-#define SIVERT_VERSION_STRING "0.1.0"
+#define SIVERT_VERSION_STRING "1.0.0"
+#endif
 
 // Include all public API headers
 #include "api.hpp"
