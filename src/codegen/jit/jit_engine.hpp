@@ -46,7 +46,8 @@ class JITCompiler {
  public:
   static JITCompiledFunction compile_function(llvm::Module* module,
                                               const std::string& func_name);
-  static bool execute_entry(llvm::Module* module, const std::string& func_name);
+  static bool execute_entry(llvm::Module* module, const std::string& func_name,
+                            unsigned opt_level = 2);
   static bool execute_main(llvm::Module* module);
 };
 

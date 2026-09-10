@@ -5,8 +5,10 @@
 
 // Then LLVM headers
 #include "llvm_codegen.hpp"
+#include "../optimization/optimizer.hpp"
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
@@ -24,6 +26,29 @@
 #include <iostream>
 
 namespace sivert::codegen {
+
+namespace {
+llvm::Type* builtin_type_by_name(llvm::LLVMContext& ctx,
+                                 const std::string& name) {
+  if (name == "int" || name == "i32" || name == "Int32")
+    return llvm::Type::getInt32Ty(ctx);
+  if (name == "i64" || name == "long" || name == "Long" || name == "Int64")
+    return llvm::Type::getInt64Ty(ctx);
+  if (name == "i16" || name == "short" || name == "Int16")
+    return llvm::Type::getInt16Ty(ctx);
+  if (name == "i8" || name == "byte" || name == "Int8")
+    return llvm::Type::getInt8Ty(ctx);
+  if (name == "i1" || name == "bool" || name == "boolean" || name == "Bool")
+    return llvm::Type::getInt1Ty(ctx);
+  if (name == "float" || name == "f32" || name == "Float")
+    return llvm::Type::getFloatTy(ctx);
+  if (name == "double" || name == "f64" || name == "Double")
+    return llvm::Type::getDoubleTy(ctx);
+  if (name == "void" || name == "Void")
+    return llvm::Type::getVoidTy(ctx);
+  return nullptr;
+}
+}  // namespace
 
 LLVMCodeGenerator::LLVMCodeGenerator(const CodeGenOptions& options)
     : CodeGenerator(options) {
@@ -157,11 +182,16 @@ bool LLVMCodeGenerator::optimize() {
       break;
   }
 
-  module_manager_->optimize(level);
+  // Run the custom + standard optimization pipeline (optimization/ was dead code)
+  Optimizer optimizer(module_manager_->get_module());
+  optimizer.run_optimization_passes(level);
 
   auto end = std::chrono::high_resolution_clock::now();
   stats_.optimization_time_ms =
       std::chrono::duration<double, std::milli>(end - start).count();
+
+  stats_.optimizations_applied += optimizer.get_stats().dead_code_removed +
+                                  optimizer.get_stats().constants_folded;
 
   return true;
 }
@@ -369,6 +399,9 @@ void LLVMCodeGenerator::generate_declaration(ast::Declaration* decl) {
       generate_import_decl(static_cast<ast::ImportDeclNode*>(decl));
       break;
     default:
+      // Unsupported declarations must fail loudly instead of silently
+      // producing partial/incomplete object code.
+      codegen_error("Unsupported declaration type", decl->position);
       break;
   }
 }
@@ -409,8 +442,34 @@ void LLVMCodeGenerator::generate_statement(ast::Statement* stmt) {
       }
       break;
     }
-    default:
+    case ast::NodeType::LOOP_STMT:
+      generate_loop_stmt(static_cast<ast::LoopStmtNode*>(stmt));
       break;
+    case ast::NodeType::MATCH_STMT:
+      generate_match_stmt(static_cast<ast::MatchStmtNode*>(stmt));
+      break;
+    case ast::NodeType::TRY_STMT:
+      generate_try_stmt(static_cast<ast::TryStmtNode*>(stmt));
+      break;
+    case ast::NodeType::THROW_STMT:
+      generate_throw_stmt(static_cast<ast::ThrowStmtNode*>(stmt));
+      break;
+    case ast::NodeType::ARRAY_DESTRUCTURING:
+      generate_array_destructuring(
+          static_cast<ast::ArrayDestructuringNode*>(stmt));
+      break;
+    case ast::NodeType::TUPLE_DESTRUCTURING:
+      generate_tuple_destructuring(
+          static_cast<ast::TupleDestructuringNode*>(stmt));
+      break;
+    case ast::NodeType::OBJECT_DESTRUCTURING:
+      generate_object_destructuring(
+          static_cast<ast::ObjectDestructuringNode*>(stmt));
+      break;
+    default:
+      codegen_error("Unsupported statement type", stmt->position);
+      break;
+    }
   }
 }
 
@@ -446,6 +505,25 @@ llvm::Value* LLVMCodeGenerator::generate_expression(ast::Expression* expr) {
           static_cast<ast::BooleanLiteralNode*>(expr));
     case ast::NodeType::ARRAY_LITERAL:
       return generate_array_literal(static_cast<ast::ArrayLiteralNode*>(expr));
+    case ast::NodeType::TERNARY:
+      return generate_ternary(static_cast<ast::TernaryNode*>(expr));
+    case ast::NodeType::NULL_LITERAL:
+      return generate_null_literal(static_cast<ast::NullLiteralNode*>(expr));
+    case ast::NodeType::LAMBDA:
+      codegen_error("Lambda/closure expressions are not yet supported",
+                    expr->position);
+      return nullptr;
+    case ast::NodeType::REGEX_LITERAL:
+      codegen_error("Regex literals are not yet supported", expr->position);
+      return nullptr;
+    case ast::NodeType::OBJECT_LITERAL:
+      codegen_error("Object literals must be used as struct literals (Type { ... })",
+                    expr->position);
+      return nullptr;
+    case ast::NodeType::SPREAD_ELEMENT:
+      codegen_error("Spread elements must be used inside array literals",
+                    expr->position);
+      return nullptr;
     default:
       codegen_error("Unsupported expression type", expr->position);
       return nullptr;
@@ -643,71 +721,162 @@ llvm::StructType* LLVMCodeGenerator::generate_class_decl(
   if (!decl)
     return nullptr;
 
-  // Create struct type for class
-  auto* struct_type = llvm::StructType::create(context_, "class." + decl->name);
-  std::vector<llvm::Type*> field_types;
-  std::unordered_map<std::string, unsigned> member_indices;
-
-  // Collect fields and track their indices
-  unsigned field_index = 0;
-  for (auto& member : decl->members) {
-    if (member->type == ast::NodeType::VARIABLE_DECL) {
-      auto* field = static_cast<ast::VariableDeclNode*>(member.get());
-      field_types.push_back(type_converter_->get_i32_type());
-      member_indices[field->name] = field_index++;
-    }
+  // Create (or reuse) struct type for class
+  llvm::StructType* struct_type = nullptr;
+  auto it = classes_.find(decl->name);
+  if (it != classes_.end()) {
+    struct_type = it->second;
+  } else {
+    struct_type = llvm::StructType::create(context_, "class." + decl->name);
+    classes_[decl->name] = struct_type;
   }
 
-  struct_type->setBody(field_types);
+  if (!struct_type || struct_type->isOpaque()) {
+    std::vector<llvm::Type*> field_types;
+    std::unordered_map<std::string, unsigned> member_indices;
+    std::unordered_map<std::string, llvm::Type*> member_pointee_types;
 
-  // Store member indices for later lookup
-  class_member_indices_[decl->name] = member_indices;
-  classes_[decl->name] = struct_type;
-
-  // Generate methods
-  for (auto& member : decl->members) {
-    if (member->type == ast::NodeType::FUNCTION_DECL) {
-      auto* method = static_cast<ast::FunctionDeclNode*>(member.get());
-      std::vector<llvm::Type*> param_types;
-      // LLVM 21: Use opaque pointers (address space 0 is default)
-      param_types.push_back(llvm::PointerType::get(context_, 0));  // this
-
-      for (const auto& param : method->parameters) {
-        // Convert parameter type to LLVM type
-        if (param->parameter_type) {
-          auto resolved_type = resolve_ast_type(param->parameter_type.get());
-          if (resolved_type) {
-            auto param_type = get_llvm_type(resolved_type);
-            if (param_type) {
-              param_types.push_back(param_type);
-            } else {
-              // Fallback to i32 if type conversion fails
-              param_types.push_back(type_converter_->get_i32_type());
-            }
-          } else {
-            // Default to i32 if type resolution fails
-            param_types.push_back(type_converter_->get_i32_type());
-          }
-        } else {
-          // Default to i32 if no type annotation
-          param_types.push_back(type_converter_->get_i32_type());
-        }
+    // Collect fields with their real types
+    unsigned field_index = 0;
+    for (auto& member : decl->members) {
+      if (!member) {
+        continue;
       }
+      if (member->type == ast::NodeType::VARIABLE_DECL) {
+        auto* field = static_cast<ast::VariableDeclNode*>(member.get());
+        llvm::Type* field_type = type_converter_->get_i32_type();
+        if (field->declared_type) {
+          auto resolved = resolve_ast_type(field->declared_type.get());
+          if (resolved) {
+            field_type = get_llvm_type(resolved);
+          }
+        }
+        field_types.push_back(field_type);
+        member_indices[field->name] = field_index;
+        member_pointee_types[field->name] = field_type;
+        field_index++;
+      }
+    }
 
-      llvm::Type* ret_type = method->return_type
-                                 ? type_converter_->get_i32_type()
-                                 : type_converter_->get_void_type();
-      llvm::FunctionType* method_type =
-          llvm::FunctionType::get(ret_type, param_types, false);
-      llvm::Function* method_func = llvm::Function::Create(
-          method_type, llvm::Function::ExternalLinkage,
-          decl->name + "::" + method->name, module_manager_->get_module());
-      functions_[decl->name + "::" + method->name] = method_func;
+    struct_type->setBody(field_types);
+
+    // Store member indices for later lookup
+    class_member_indices_[decl->name] = member_indices;
+    class_member_pointee_types_[decl->name] = member_pointee_types;
+  }
+
+  // Generate method bodies (reuse existing prototypes across passes)
+  for (auto& member : decl->members) {
+    if (member && member->type == ast::NodeType::FUNCTION_DECL) {
+      auto* method = static_cast<ast::FunctionDeclNode*>(member.get());
+      generate_method_function(method, decl->name, struct_type);
     }
   }
 
   stats_.classes_generated++;
   return struct_type;
+}
+
+llvm::Function* LLVMCodeGenerator::generate_method_function(
+    ast::FunctionDeclNode* method, const std::string& class_name,
+    llvm::StructType* struct_type) {
+  if (!method)
+    return nullptr;
+
+  // Use a C-valid mangled symbol (never "::")
+  std::string mangled =
+      mangle_qualified_name(class_name + "::" + method->name);
+  auto existing = functions_.find(mangled);
+  if (existing != functions_.end()) {
+    return existing->second;
+  }
+
+  std::vector<llvm::Type*> param_types;
+  if (!method->is_static) {
+    // this
+    param_types.push_back(llvm::PointerType::get(context_, 0));
+  }
+
+  for (const auto& param : method->parameters) {
+    llvm::Type* param_type = type_converter_->get_i32_type();
+    if (param && param->parameter_type) {
+      auto resolved = resolve_ast_type(param->parameter_type.get());
+      if (resolved) {
+        param_type = get_llvm_type(resolved);
+      }
+    }
+    param_types.push_back(param_type);
+  }
+
+  llvm::Type* ret_type = type_converter_->get_void_type();
+  if (method->return_type) {
+    auto resolved = resolve_ast_type(method->return_type.get());
+    if (resolved) {
+      ret_type = get_llvm_type(resolved);
+    }
+  }
+
+  llvm::FunctionType* method_type =
+      llvm::FunctionType::get(ret_type, param_types, false);
+  llvm::Function* method_func = llvm::Function::Create(
+      method_type, llvm::Function::ExternalLinkage, mangled,
+      module_manager_->get_module());
+  functions_[mangled] = method_func;
+
+  if (method->kind == ast::FunctionKind::DESTRUCTOR) {
+    class_destructors_[class_name] = method_func;
+  }
+
+  // Generate body if present and not already defined
+  if (method->body && method_func->empty()) {
+    llvm::BasicBlock* entry = create_basic_block("entry", method_func);
+    builder_->SetInsertPoint(entry);
+
+    current_function_ = method_func;
+
+    unsigned arg_idx = 0;
+    for (auto& arg : method_func->args()) {
+      std::string param_name;
+      if (arg_idx == 0 && !method->is_static) {
+        param_name = "this";
+      } else {
+        size_t decl_idx = method->is_static ? arg_idx : arg_idx - 1;
+        if (decl_idx < method->parameters.size() &&
+            method->parameters[decl_idx]) {
+          param_name = method->parameters[decl_idx]->name;
+        } else {
+          param_name = "arg" + std::to_string(arg_idx);
+        }
+      }
+      arg.setName(param_name);
+
+      llvm::AllocaInst* alloca =
+          create_entry_block_alloca(arg.getType(), param_name);
+      create_store(&arg, alloca);
+      named_values_[param_name] = alloca;
+      named_value_types_[param_name] = arg.getType();
+      track_value_type(alloca, arg.getType());
+      arg_idx++;
+    }
+
+    generate_statement(method->body.get());
+
+    // Add return if missing
+    if (!builder_->GetInsertBlock()->getTerminator()) {
+      if (ret_type->isVoidTy()) {
+        builder_->CreateRetVoid();
+      } else {
+        builder_->CreateRet(llvm::Constant::getNullValue(ret_type));
+      }
+    }
+
+    current_function_ = nullptr;
+    named_values_.clear();
+    named_value_types_.clear();
+    named_pointer_pointee_types_.clear();
+  }
+
+  return method_func;
 }
 
 llvm::StructType* LLVMCodeGenerator::generate_struct_decl(
@@ -853,11 +1022,13 @@ llvm::Type* LLVMCodeGenerator::generate_enum_decl(ast::EnumDeclNode* decl) {
 
       llvm::FunctionType* ctor_type =
           llvm::FunctionType::get(enum_struct, param_types, false);
+      std::string ctor_mangled = mangle_qualified_name(
+          decl->name + "::" + variant.name);
       llvm::Function* ctor_func = llvm::Function::Create(
-          ctor_type, llvm::Function::ExternalLinkage,
-          decl->name + "::" + variant.name, module_manager_->get_module());
+          ctor_type, llvm::Function::ExternalLinkage, ctor_mangled,
+          module_manager_->get_module());
 
-      functions_[decl->name + "::" + variant.name] = ctor_func;
+      functions_[ctor_mangled] = ctor_func;
     }
 
     return enum_struct;
@@ -878,14 +1049,16 @@ llvm::Type* LLVMCodeGenerator::generate_enum_decl(ast::EnumDeclNode* decl) {
 
       // Create a global constant for the variant
       if (auto* const_val = llvm::dyn_cast<llvm::Constant>(variant_value)) {
+        std::string variant_mangled =
+            mangle_qualified_name(decl->name + "::" + variant.name);
         llvm::GlobalVariable* global = new llvm::GlobalVariable(
             *module_manager_->get_module(), underlying_type,
             true,  // is constant
             llvm::GlobalValue::ExternalLinkage, const_val,
-            decl->name + "::" + variant.name);
+            variant_mangled);
 
-        named_values_[decl->name + "::" + variant.name] = global;
-        named_value_types_[decl->name + "::" + variant.name] = underlying_type;
+        named_values_[variant_mangled] = global;
+        named_value_types_[variant_mangled] = underlying_type;
       }
     }
 
@@ -923,6 +1096,8 @@ void LLVMCodeGenerator::generate_import_decl(ast::ImportDeclNode* decl) {
     // Get the name that will be used locally
     std::string local_name = spec.local_name.value_or(spec.imported_name);
     std::string qualified_name = decl->module_path + "::" + spec.imported_name;
+    // Use a C-valid mangled symbol for linkage (never "::")
+    std::string mangled_qualified = mangle_qualified_name(qualified_name);
 
     // Try to look up the symbol in the symbol table
     auto* symbol = const_cast<semantic::SymbolTable*>(symbols_)->lookup(qualified_name);
@@ -983,7 +1158,7 @@ void LLVMCodeGenerator::generate_import_decl(ast::ImportDeclNode* decl) {
 
         llvm::Function* func = llvm::Function::Create(
             func_type, llvm::Function::ExternalLinkage,
-            qualified_name,  // Use qualified name for linking
+            mangled_qualified,  // Use mangled qualified name for linking
             module_manager_->get_module());
 
         functions_[local_name] = func;
@@ -1025,7 +1200,7 @@ void LLVMCodeGenerator::generate_import_decl(ast::ImportDeclNode* decl) {
             !symbol->is_mutable,  // Use mutability from symbol
             llvm::GlobalValue::ExternalLinkage,
             nullptr,  // No initializer for external
-            qualified_name);
+            mangled_qualified);
 
         named_values_[local_name] = global;
         named_value_types_[local_name] = var_type;
@@ -1042,7 +1217,7 @@ void LLVMCodeGenerator::generate_import_decl(ast::ImportDeclNode* decl) {
 
         // Create opaque struct type for external class/struct
         llvm::StructType* struct_type =
-            llvm::StructType::create(context_, qualified_name);
+            llvm::StructType::create(context_, mangled_qualified);
 
         classes_[local_name] = struct_type;
         break;
@@ -1086,7 +1261,7 @@ void LLVMCodeGenerator::generate_import_decl(ast::ImportDeclNode* decl) {
               //   union data;   // payload (largest variant)
               // }
               llvm::StructType* enum_struct =
-                  llvm::StructType::create(context_, qualified_name);
+                  llvm::StructType::create(context_, mangled_qualified);
               classes_[local_name] = enum_struct;
             }
           }
@@ -1096,7 +1271,7 @@ void LLVMCodeGenerator::generate_import_decl(ast::ImportDeclNode* decl) {
         if (!enum_underlying_type &&
             classes_.find(local_name) == classes_.end()) {
           llvm::StructType* enum_type =
-              llvm::StructType::create(context_, qualified_name);
+              llvm::StructType::create(context_, mangled_qualified);
           classes_[local_name] = enum_type;
         }
 
@@ -1130,9 +1305,26 @@ void LLVMCodeGenerator::generate_block_stmt(ast::BlockStmtNode* stmt) {
   if (!stmt)
     return;
 
+  if (!stmt->creates_scope) {
+    for (auto& s : stmt->statements) {
+      generate_statement(s.get());
+    }
+    return;
+  }
+
+  // Block creates a new scope: save the current symbol maps and restore them
+  // afterwards so inner variables don't leak out or shadow outer ones.
+  auto saved_values = named_values_;
+  auto saved_value_types = named_value_types_;
+  auto saved_pointee_types = named_pointer_pointee_types_;
+
   for (auto& s : stmt->statements) {
     generate_statement(s.get());
   }
+
+  named_values_ = std::move(saved_values);
+  named_value_types_ = std::move(saved_value_types);
+  named_pointer_pointee_types_ = std::move(saved_pointee_types);
 }
 
 void LLVMCodeGenerator::generate_if_stmt(ast::IfStmtNode* stmt) {
@@ -1599,6 +1791,53 @@ void LLVMCodeGenerator::generate_for_stmt(ast::ForStmtNode* stmt) {
   builder_->SetInsertPoint(body_bb);
   // Push loop context for break/continue
   loop_stack_.push_back({end_bb, inc_bb});
+
+  // FOR_IN / FOR_OF: bind the loop variable to iterable[index]
+  if (effective_loop_type == ast::ForLoopType::FOR_IN ||
+      effective_loop_type == ast::ForLoopType::FOR_OF) {
+    std::string index_name =
+        "__loop_idx_" + std::to_string(reinterpret_cast<uintptr_t>(stmt));
+    std::string iterable_name =
+        "__loop_iterable_" + std::to_string(reinterpret_cast<uintptr_t>(stmt));
+    auto iter_it = named_values_.find(iterable_name);
+    auto idx_it = named_values_.find(index_name);
+    if (iter_it != named_values_.end() && idx_it != named_values_.end()) {
+      llvm::Value* idx_val = create_load(idx_it->second, "loop_idx");
+      if (idx_val) {
+        llvm::Value* iterable_ptr = create_load(iter_it->second, "iterable");
+        if (iterable_ptr && iterable_ptr->getType()->isPointerTy()) {
+          llvm::Type* pointee = get_pointee_type(iterable_ptr);
+          llvm::Value* elem_ptr = nullptr;
+          llvm::Type* elem_type = nullptr;
+          if (pointee && pointee->isArrayTy()) {
+            elem_type = pointee->getArrayElementType();
+            elem_ptr = builder_->CreateGEP(
+                pointee, iterable_ptr,
+                {llvm::ConstantInt::get(type_converter_->get_i32_type(), 0),
+                 idx_val},
+                "loop_elem_ptr");
+          } else if (pointee) {
+            elem_type = pointee;
+            elem_ptr = builder_->CreateGEP(pointee, iterable_ptr, {idx_val},
+                                           "loop_elem_ptr");
+          }
+          if (elem_ptr && elem_type) {
+            std::string var_name = stmt->loop_variables[0];
+            llvm::AllocaInst* loop_var =
+                create_entry_block_alloca(elem_type, var_name);
+            llvm::Value* elem_val = create_load(elem_ptr, var_name);
+            if (elem_val) {
+              create_store(elem_val, loop_var);
+              named_values_[var_name] = loop_var;
+              named_value_types_[var_name] = elem_type;
+              track_value_type(loop_var, elem_type);
+            }
+          }
+        }
+      }
+    }
+  }
+
   if (stmt->body) {
     generate_statement(stmt->body.get());
   }
@@ -1735,6 +1974,236 @@ void LLVMCodeGenerator::generate_continue_stmt(ast::ContinueStmtNode* stmt) {
   builder_->CreateBr(loop_stack_.back().continue_target);
 }
 
+void LLVMCodeGenerator::generate_loop_stmt(ast::LoopStmtNode* stmt) {
+  if (!stmt || !current_function_)
+    return;
+
+  // Lower `loop { body }` to `while (true) { body }`
+  llvm::BasicBlock* cond_bb =
+      create_basic_block("loop.cond", current_function_);
+  llvm::BasicBlock* body_bb =
+      create_basic_block("loop.body", current_function_);
+  llvm::BasicBlock* end_bb =
+      create_basic_block("loop.end", current_function_);
+
+  builder_->CreateBr(cond_bb);
+  builder_->SetInsertPoint(cond_bb);
+  builder_->CreateBr(body_bb);
+
+  builder_->SetInsertPoint(body_bb);
+  // continue -> cond_bb, break -> end_bb (matches while semantics)
+  loop_stack_.push_back({end_bb, cond_bb});
+  if (stmt->body) {
+    generate_statement(stmt->body.get());
+  }
+  loop_stack_.pop_back();
+  if (!builder_->GetInsertBlock()->getTerminator()) {
+    builder_->CreateBr(cond_bb);
+  }
+
+  builder_->SetInsertPoint(end_bb);
+}
+
+void LLVMCodeGenerator::generate_match_stmt(ast::MatchStmtNode* stmt) {
+  if (!stmt)
+    return;
+  // Pattern-matching requires a runtime discriminator scheme; reject loudly
+  // instead of silently producing no code.
+  codegen_error("Match statements are not yet supported by the LLVM codegen",
+                stmt->position);
+}
+
+void LLVMCodeGenerator::generate_try_stmt(ast::TryStmtNode* stmt) {
+  if (!stmt)
+    return;
+  codegen_error("Try/catch statements are not yet supported by the LLVM codegen",
+                stmt->position);
+}
+
+void LLVMCodeGenerator::generate_throw_stmt(ast::ThrowStmtNode* stmt) {
+  if (!stmt)
+    return;
+  codegen_error("Throw statements are not yet supported by the LLVM codegen",
+                stmt->position);
+}
+
+void LLVMCodeGenerator::generate_array_destructuring(
+    ast::ArrayDestructuringNode* stmt) {
+  if (!stmt)
+    return;
+
+  if (stmt->has_rest) {
+    codegen_error("Rest elements in array destructuring are not yet supported",
+                  stmt->position);
+    return;
+  }
+  if (!stmt->initializer) {
+    codegen_error("Array destructuring requires an initializer",
+                  stmt->position);
+    return;
+  }
+
+  llvm::Value* array = generate_expression(stmt->initializer.get());
+  if (!array)
+    return;
+
+  llvm::Value* base_ptr = nullptr;
+  llvm::Type* elem_type = nullptr;
+  llvm::ArrayType* array_type = nullptr;
+
+  if (array->getType()->isArrayTy()) {
+    // Array value: keep it in a temp alloca so we can GEP into it.
+    array_type = llvm::cast<llvm::ArrayType>(array->getType());
+    elem_type = array_type->getElementType();
+    llvm::AllocaInst* alloca =
+        create_entry_block_alloca(array_type, "destructure");
+    create_store(array, alloca);
+    base_ptr = alloca;
+  } else if (array->getType()->isPointerTy()) {
+    elem_type = get_pointee_type(array);
+    if (!elem_type) {
+      codegen_error(
+          "Cannot determine element type for array destructuring (type not "
+          "tracked)",
+          stmt->position);
+      return;
+    }
+    if (elem_type->isArrayTy()) {
+      // Pointer to [N x T]: index as array-of-instance.
+      array_type = llvm::cast<llvm::ArrayType>(elem_type);
+      elem_type = array_type->getElementType();
+    }
+    base_ptr = array;
+  } else {
+    codegen_error("Cannot destructure this value as an array", stmt->position);
+    return;
+  }
+
+  for (size_t i = 0; i < stmt->names.size(); ++i) {
+    const std::string& name = stmt->names[i];
+    llvm::Value* elem_ptr = nullptr;
+
+    if (array_type) {
+      std::vector<llvm::Value*> indices;
+      indices.push_back(
+          llvm::ConstantInt::get(type_converter_->get_i32_type(), 0));
+      indices.push_back(
+          llvm::ConstantInt::get(type_converter_->get_i32_type(), i));
+      elem_ptr = builder_->CreateGEP(array_type, base_ptr, indices,
+                                     "destructure_elem");
+    } else {
+      elem_ptr = builder_->CreateGEP(
+          elem_type, base_ptr,
+          llvm::ConstantInt::get(type_converter_->get_i32_type(), i),
+          "destructure_elem");
+    }
+    track_value_type(elem_ptr, elem_type);
+
+    llvm::Value* elem =
+        create_load_with_type(elem_ptr, elem_type, name + "_bind");
+    if (!elem)
+      return;
+    llvm::AllocaInst* alloca = create_entry_block_alloca(elem_type, name);
+    create_store(elem, alloca);
+    named_values_[name] = alloca;
+    named_value_types_[name] = elem_type;
+    track_value_type(alloca, elem_type);
+  }
+}
+
+void LLVMCodeGenerator::generate_tuple_destructuring(
+    ast::TupleDestructuringNode* stmt) {
+  if (!stmt)
+    return;
+
+  if (stmt->has_rest) {
+    codegen_error("Rest elements in tuple destructuring are not yet supported",
+                  stmt->position);
+    return;
+  }
+  if (!stmt->initializer) {
+    codegen_error("Tuple destructuring requires an initializer",
+                  stmt->position);
+    return;
+  }
+
+  // Tuples are lowered through the same array/element machinery; if the
+  // element type can't be tracked we reject loudly.
+  llvm::Value* tuple = generate_expression(stmt->initializer.get());
+  if (!tuple)
+    return;
+
+  llvm::Value* base_ptr = nullptr;
+  llvm::Type* elem_type = nullptr;
+  llvm::ArrayType* array_type = nullptr;
+
+  if (tuple->getType()->isArrayTy()) {
+    array_type = llvm::cast<llvm::ArrayType>(tuple->getType());
+    elem_type = array_type->getElementType();
+    llvm::AllocaInst* alloca =
+        create_entry_block_alloca(array_type, "tuple_destructure");
+    create_store(tuple, alloca);
+    base_ptr = alloca;
+  } else if (tuple->getType()->isPointerTy()) {
+    elem_type = get_pointee_type(tuple);
+    if (!elem_type) {
+      codegen_error(
+          "Cannot determine element type for tuple destructuring (type not "
+          "tracked)",
+          stmt->position);
+      return;
+    }
+    if (elem_type->isArrayTy()) {
+      array_type = llvm::cast<llvm::ArrayType>(elem_type);
+      elem_type = array_type->getElementType();
+    }
+    base_ptr = tuple;
+  } else {
+    codegen_error("Cannot destructure this value as a tuple", stmt->position);
+    return;
+  }
+
+  for (size_t i = 0; i < stmt->names.size(); ++i) {
+    const std::string& name = stmt->names[i];
+    llvm::Value* elem_ptr = nullptr;
+
+    if (array_type) {
+      std::vector<llvm::Value*> indices;
+      indices.push_back(
+          llvm::ConstantInt::get(type_converter_->get_i32_type(), 0));
+      indices.push_back(
+          llvm::ConstantInt::get(type_converter_->get_i32_type(), i));
+      elem_ptr = builder_->CreateGEP(array_type, base_ptr, indices,
+                                     "tuple_destructure_elem");
+    } else {
+      elem_ptr = builder_->CreateGEP(
+          elem_type, base_ptr,
+          llvm::ConstantInt::get(type_converter_->get_i32_type(), i),
+          "tuple_destructure_elem");
+    }
+    track_value_type(elem_ptr, elem_type);
+
+    llvm::Value* elem =
+        create_load_with_type(elem_ptr, elem_type, name + "_bind");
+    if (!elem)
+      return;
+    llvm::AllocaInst* alloca = create_entry_block_alloca(elem_type, name);
+    create_store(elem, alloca);
+    named_values_[name] = alloca;
+    named_value_types_[name] = elem_type;
+    track_value_type(alloca, elem_type);
+  }
+}
+
+void LLVMCodeGenerator::generate_object_destructuring(
+    ast::ObjectDestructuringNode* stmt) {
+  if (!stmt)
+    return;
+  codegen_error(
+      "Object destructuring is not yet supported by the LLVM codegen",
+      stmt->position);
+}
+
 // ============================================================================
 // Expression Generation
 // ============================================================================
@@ -1743,55 +2212,46 @@ llvm::Value* LLVMCodeGenerator::generate_binary_op(ast::BinaryOpNode* expr) {
   if (!expr)
     return nullptr;
 
+  // Cast operator: `value as Type` — the RHS names a type, not a runtime value.
+  if (expr->op == ast::BinaryOperator::AS) {
+    llvm::Value* value = generate_expression(expr->left.get());
+    if (!value)
+      return nullptr;
+
+    std::string type_name;
+    if (auto* type_id =
+            dynamic_cast<ast::IdentifierNode*>(expr->right.get())) {
+      type_name = type_id->name;
+    }
+
+    llvm::Type* target_type = nullptr;
+    if (!type_name.empty()) {
+      if (types_) {
+        auto sem_type = const_cast<semantic::types::TypeRegistry*>(types_)
+                            ->get(type_name);
+        if (sem_type) {
+          target_type = get_llvm_type(sem_type);
+        }
+      }
+      if (!target_type) {
+        target_type = builtin_type_by_name(context_, type_name);
+      }
+    }
+
+    if (!target_type) {
+      codegen_error("Invalid target type in 'as' cast", expr->position);
+      return nullptr;
+    }
+    return generate_cast_op(value, target_type, expr->position);
+  }
+
   llvm::Value* lhs = generate_expression(expr->left.get());
   llvm::Value* rhs = generate_expression(expr->right.get());
 
   if (!lhs || !rhs)
     return nullptr;
 
-  // Promote types if needed
-  if (lhs->getType() != rhs->getType()) {
-    lhs = LLVMValueHelper::promote_numeric(*builder_, lhs, rhs);
-    rhs = LLVMValueHelper::promote_numeric(*builder_, rhs, lhs);
-  }
-
-  if (expr->op == ast::BinaryOperator::ADD) {
-    // String concatenation via runtime builtin
-    if (lhs->getType()->isPointerTy() && rhs->getType()->isPointerTy()) {
-      llvm::Function* concat = get_string_concat_function();
-      if (!concat) {
-        codegen_error("Missing runtime function for string concatenation",
-                      expr->position);
-        return nullptr;
-      }
-      return builder_->CreateCall(concat, {lhs, rhs}, "str_concat");
-    }
-  }
-
-  switch (expr->op) {
-    case ast::BinaryOperator::ADD:
-    case ast::BinaryOperator::SUBTRACT:
-    case ast::BinaryOperator::MULTIPLY:
-    case ast::BinaryOperator::DIVIDE:
-    case ast::BinaryOperator::MODULO:
-      return generate_arithmetic_op(lhs, rhs, expr->op);
-
-    case ast::BinaryOperator::EQUAL:
-    case ast::BinaryOperator::NOT_EQUAL:
-    case ast::BinaryOperator::LESS:
-    case ast::BinaryOperator::LESS_EQUAL:
-    case ast::BinaryOperator::GREATER:
-    case ast::BinaryOperator::GREATER_EQUAL:
-      return generate_comparison_op(lhs, rhs, expr->op);
-
-    case ast::BinaryOperator::LOGICAL_AND:
-    case ast::BinaryOperator::LOGICAL_OR:
-      return generate_logical_op(lhs, rhs, expr->op);
-
-    default:
-      codegen_error("Unsupported binary operator", expr->position);
-      return nullptr;
-  }
+  return apply_binary_op(lhs, rhs, expr->op, expr->position);
 }
 
 llvm::Value* LLVMCodeGenerator::generate_arithmetic_op(llvm::Value* lhs,
@@ -1875,18 +2335,380 @@ llvm::Value* LLVMCodeGenerator::generate_logical_op(llvm::Value* lhs,
   }
 }
 
+llvm::Value* LLVMCodeGenerator::apply_binary_op(llvm::Value* lhs,
+                                                llvm::Value* rhs,
+                                                ast::BinaryOperator op,
+                                                const Position& pos) {
+  if (!lhs || !rhs)
+    return nullptr;
+
+  // Promote numeric operands to a common type (int/float widening).
+  if (!lhs->getType()->isPointerTy() && !rhs->getType()->isPointerTy()) {
+    if (lhs->getType() != rhs->getType()) {
+      lhs = LLVMValueHelper::promote_numeric(*builder_, lhs, rhs);
+      rhs = LLVMValueHelper::promote_numeric(*builder_, rhs, lhs);
+    }
+  }
+
+  switch (op) {
+    case ast::BinaryOperator::ADD:
+    case ast::BinaryOperator::SUBTRACT:
+    case ast::BinaryOperator::MULTIPLY:
+    case ast::BinaryOperator::DIVIDE:
+    case ast::BinaryOperator::MODULO:
+      // String concatenation via runtime builtin for ADD on pointers
+      if (op == ast::BinaryOperator::ADD && lhs->getType()->isPointerTy() &&
+          rhs->getType()->isPointerTy()) {
+        llvm::Function* concat = get_string_concat_function();
+        if (!concat) {
+          codegen_error("Missing runtime function for string concatenation",
+                        pos);
+          return nullptr;
+        }
+        return builder_->CreateCall(concat, {lhs, rhs}, "str_concat");
+      }
+      return generate_arithmetic_op(lhs, rhs, op);
+
+    case ast::BinaryOperator::EQUAL:
+    case ast::BinaryOperator::NOT_EQUAL:
+    case ast::BinaryOperator::LESS:
+    case ast::BinaryOperator::LESS_EQUAL:
+    case ast::BinaryOperator::GREATER:
+    case ast::BinaryOperator::GREATER_EQUAL:
+      return generate_comparison_op(lhs, rhs, op);
+
+    case ast::BinaryOperator::LOGICAL_AND:
+    case ast::BinaryOperator::LOGICAL_OR:
+      return generate_logical_op(lhs, rhs, op);
+
+    case ast::BinaryOperator::BITWISE_AND:
+      return builder_->CreateAnd(lhs, rhs, "band");
+    case ast::BinaryOperator::BITWISE_OR:
+      return builder_->CreateOr(lhs, rhs, "bor");
+    case ast::BinaryOperator::BITWISE_XOR:
+      return builder_->CreateXor(lhs, rhs, "bxor");
+    case ast::BinaryOperator::LEFT_SHIFT:
+      return builder_->CreateShl(lhs, rhs, "shl");
+    case ast::BinaryOperator::RIGHT_SHIFT:
+      // Signed right shift (matching the signed int semantics of the language)
+      return builder_->CreateAShr(lhs, rhs, "ashr");
+
+    case ast::BinaryOperator::POWER:
+      return generate_power(lhs, rhs, pos);
+
+    case ast::BinaryOperator::NULL_COALESCE: {
+      // lhs ?? rhs : use lhs unless it is null (pointer) / zero (int)
+      llvm::Value* is_empty = nullptr;
+      if (lhs->getType()->isPointerTy()) {
+        is_empty = builder_->CreateICmpEQ(
+            lhs,
+            llvm::ConstantPointerNull::get(
+                llvm::cast<llvm::PointerType>(lhs->getType())),
+            "coalesce_null");
+      } else {
+        is_empty = builder_->CreateICmpEQ(
+            lhs, llvm::ConstantInt::get(lhs->getType(), 0), "coalesce_zero");
+      }
+      return builder_->CreateSelect(is_empty, rhs, lhs, "coalesce");
+    }
+
+    case ast::BinaryOperator::AS:
+      // Handled in generate_binary_op (reaches here only on error paths)
+      codegen_error("Invalid 'as' cast expression", pos);
+      return nullptr;
+
+    case ast::BinaryOperator::PIPELINE:
+    case ast::BinaryOperator::RANGE_INCLUSIVE:
+    case ast::BinaryOperator::RANGE_EXCLUSIVE:
+    case ast::BinaryOperator::IN:
+    case ast::BinaryOperator::INSTANCEOF:
+    case ast::BinaryOperator::IS:
+      codegen_error(
+          "Binary operator is not supported as a value-producing expression by "
+          "the LLVM codegen",
+          pos);
+      return nullptr;
+
+    default:
+      codegen_error("Unsupported binary operator", pos);
+      return nullptr;
+  }
+}
+
+llvm::Value* LLVMCodeGenerator::generate_power(llvm::Value* lhs,
+                                               llvm::Value* rhs,
+                                               const Position& pos) {
+  if (!lhs || !rhs || !current_function_) {
+    codegen_error("Invalid operands for power operator", pos);
+    return nullptr;
+  }
+
+  llvm::Type* ty = lhs->getType();
+
+  if (ty->isFloatingPointTy()) {
+    llvm::Function* pow_fn = get_pow_function();
+    if (!pow_fn) {
+      codegen_error("Failed to declare llvm.pow.f64", pos);
+      return nullptr;
+    }
+    llvm::Value* a = lhs;
+    llvm::Value* b = rhs;
+    if (a->getType()->isFloatTy()) {
+      a = builder_->CreateFPExt(a, llvm::Type::getDoubleTy(context_),
+                                "pow_ext_a");
+    }
+    if (b->getType()->isFloatTy()) {
+      b = builder_->CreateFPExt(b, llvm::Type::getDoubleTy(context_),
+                                "pow_ext_b");
+    }
+    llvm::Value* result = builder_->CreateCall(pow_fn, {a, b}, "pow");
+    if (ty->isFloatTy()) {
+      result = builder_->CreateFPTrunc(result, llvm::Type::getFloatTy(context_),
+                                       "pow_trunc");
+    }
+    return result;
+  }
+
+  if (!ty->isIntegerTy()) {
+    codegen_error("Power operator requires integer or float operands", pos);
+    return nullptr;
+  }
+
+  // Integer exponentiation via an emitted loop. A negative exponent is an
+  // runtime error (undefined for integer x^negative).
+  llvm::Value* exp = rhs;
+  if (exp->getType() != ty) {
+    if (exp->getType()->isIntegerTy() &&
+        exp->getType()->getIntegerBitWidth() < ty->getIntegerBitWidth()) {
+      exp = builder_->CreateSExt(exp, ty, "pow_exp_sext");
+    } else if (exp->getType()->isIntegerTy()) {
+      exp = builder_->CreateTrunc(exp, ty, "pow_exp_trunc");
+    } else {
+      codegen_error("Power exponent must be an integer", pos);
+      return nullptr;
+    }
+  }
+
+  llvm::Value* zero = llvm::ConstantInt::get(ty, 0);
+  llvm::Value* one = llvm::ConstantInt::get(ty, 1);
+
+  llvm::AllocaInst* result = create_entry_block_alloca(ty, "pow_result");
+  llvm::AllocaInst* idx = create_entry_block_alloca(ty, "pow_idx");
+  create_store(one, result);
+  create_store(zero, idx);
+
+  llvm::Value* is_neg = builder_->CreateICmpSLT(exp, zero, "pow_neg");
+  llvm::BasicBlock* neg_bb =
+      create_basic_block("pow.neg", current_function_);
+  llvm::BasicBlock* loop_bb =
+      create_basic_block("pow.loop", current_function_);
+  llvm::BasicBlock* body_bb =
+      create_basic_block("pow.body", current_function_);
+  llvm::BasicBlock* end_bb =
+      create_basic_block("pow.end", current_function_);
+  builder_->CreateCondBr(is_neg, neg_bb, loop_bb);
+
+  builder_->SetInsertPoint(neg_bb);
+  llvm::Constant* neg_msg = builder_->CreateGlobalString(
+      "Integer power operator: negative exponent is undefined",
+      "pow_neg_msg");
+  builder_->CreateCall(get_or_declare_panic_function(), {neg_msg});
+  builder_->CreateUnreachable();
+
+  builder_->SetInsertPoint(loop_bb);
+  llvm::Value* cur = create_load(idx, "pow_i");
+  llvm::Value* done = builder_->CreateICmpSGE(cur, exp, "pow_done");
+  builder_->CreateCondBr(done, end_bb, body_bb);
+
+  builder_->SetInsertPoint(body_bb);
+  llvm::Value* acc = create_load(result, "pow_acc");
+  llvm::Value* next_acc = builder_->CreateMul(acc, lhs, "pow_acc_next");
+  create_store(next_acc, result);
+  llvm::Value* next = builder_->CreateAdd(cur, one, "pow_i_next");
+  create_store(next, idx);
+  builder_->CreateBr(loop_bb);
+
+  builder_->SetInsertPoint(end_bb);
+  llvm::Value* out = create_load(result, "pow_out");
+  track_value_type(out, ty);
+  return out;
+}
+
+llvm::Value* LLVMCodeGenerator::generate_cast_op(llvm::Value* value,
+                                                 llvm::Type* target_type,
+                                                 const Position& pos) {
+  if (!value || !target_type) {
+    codegen_error("Invalid cast", pos);
+    return nullptr;
+  }
+
+  llvm::Type* src = value->getType();
+  if (src == target_type) {
+    return value;
+  }
+
+  if (src->isIntegerTy() && target_type->isIntegerTy()) {
+    if (src->getIntegerBitWidth() < target_type->getIntegerBitWidth()) {
+      return builder_->CreateSExt(value, target_type, "cast");
+    }
+    if (src->getIntegerBitWidth() > target_type->getIntegerBitWidth()) {
+      return builder_->CreateTrunc(value, target_type, "cast");
+    }
+    return value;  // same width, different representation
+  }
+  if (src->isIntegerTy() && target_type->isFloatingPointTy()) {
+    return builder_->CreateSIToFP(value, target_type, "cast");
+  }
+  if (src->isFloatingPointTy() && target_type->isIntegerTy()) {
+    return builder_->CreateFPToSI(value, target_type, "cast");
+  }
+  if (src->isFloatingPointTy() && target_type->isFloatingPointTy()) {
+    if (src->getPrimitiveSizeInBits() < target_type->getPrimitiveSizeInBits()) {
+      return builder_->CreateFPExt(value, target_type, "cast");
+    }
+    return builder_->CreateFPTrunc(value, target_type, "cast");
+  }
+  if (src->isPointerTy() && target_type->isIntegerTy()) {
+    return builder_->CreatePtrToInt(value, target_type, "cast");
+  }
+  if (src->isIntegerTy() && target_type->isPointerTy()) {
+    return builder_->CreateIntToPtr(value, target_type, "cast");
+  }
+  if (src->isPointerTy() && target_type->isPointerTy()) {
+    return builder_->CreateBitCast(value, target_type, "cast");
+  }
+
+  codegen_error("Unsupported cast between types", pos);
+  return nullptr;
+}
+
 llvm::Value* LLVMCodeGenerator::generate_unary_op(ast::UnaryOpNode* expr) {
   if (!expr)
     return nullptr;
 
-  if (expr->op == ast::UnaryOperator::REF ||
-      expr->op == ast::UnaryOperator::REF_MUT) {
-    llvm::Value* ptr = generate_lvalue(expr->operand.get());
-    if (!ptr) {
-      codegen_error("Invalid reference operand", expr->position);
-      return nullptr;
+  switch (expr->op) {
+    case ast::UnaryOperator::REF:
+    case ast::UnaryOperator::REF_MUT:
+    case ast::UnaryOperator::ADDRESS_OF:
+    case ast::UnaryOperator::BORROW: {
+      llvm::Value* ptr = generate_lvalue(expr->operand.get());
+      if (!ptr) {
+        codegen_error("Invalid reference operand", expr->position);
+        return nullptr;
+      }
+      return ptr;
     }
-    return ptr;
+
+    case ast::UnaryOperator::PRE_INCREMENT:
+    case ast::UnaryOperator::POST_INCREMENT:
+    case ast::UnaryOperator::PRE_DECREMENT:
+    case ast::UnaryOperator::POST_DECREMENT: {
+      llvm::Value* ptr = generate_lvalue(expr->operand.get());
+      if (!ptr) {
+        codegen_error(
+            "Invalid increment/decrement operand (must be an lvalue)",
+            expr->position);
+        return nullptr;
+      }
+      llvm::Type* ty = get_pointee_type(ptr);
+      if (!ty || !ty->isIntegerTy()) {
+        codegen_error("Increment/decrement requires an integer lvalue",
+                      expr->position);
+        return nullptr;
+      }
+      llvm::Value* cur = create_load_with_type(ptr, ty, "inc_cur");
+      llvm::Value* one = llvm::ConstantInt::get(ty, 1);
+      bool is_inc = (expr->op == ast::UnaryOperator::PRE_INCREMENT ||
+                     expr->op == ast::UnaryOperator::POST_INCREMENT);
+      llvm::Value* next_val =
+          is_inc ? builder_->CreateAdd(cur, one, "inc_next")
+                 : builder_->CreateSub(cur, one, "dec_next");
+      create_store(next_val, ptr);
+      bool is_post = (expr->op == ast::UnaryOperator::POST_INCREMENT ||
+                      expr->op == ast::UnaryOperator::POST_DECREMENT);
+      return is_post ? cur : next_val;
+    }
+
+    case ast::UnaryOperator::DEREFERENCE: {
+      llvm::Value* operand = generate_expression(expr->operand.get());
+      if (!operand || !operand->getType()->isPointerTy()) {
+        codegen_error("Dereference requires a pointer operand",
+                      expr->position);
+        return nullptr;
+      }
+      llvm::Type* elem = get_pointee_type(operand);
+      if (!elem) {
+        codegen_error(
+            "Cannot determine pointee type for dereference (type not tracked)",
+            expr->position);
+        return nullptr;
+      }
+      return create_load_with_type(operand, elem, "deref");
+    }
+
+    case ast::UnaryOperator::SIZEOF: {
+      // Do NOT evaluate the operand — compute its type statically.
+      llvm::Type* target_type = nullptr;
+      if (auto* id = dynamic_cast<ast::IdentifierNode*>(expr->operand.get())) {
+        auto it = named_value_types_.find(id->name);
+        if (it != named_value_types_.end()) {
+          target_type = it->second;
+        } else {
+          auto vit = named_values_.find(id->name);
+          if (vit != named_values_.end()) {
+            target_type = get_pointee_type(vit->second);
+          }
+        }
+      } else if (auto* il =
+                     dynamic_cast<ast::IntegerLiteralNode*>(expr->operand.get())) {
+        (void)il;
+        target_type = type_converter_->get_i32_type();
+      } else if (auto* fl =
+                     dynamic_cast<ast::FloatLiteralNode*>(expr->operand.get())) {
+        (void)fl;
+        target_type = type_converter_->get_f64_type();
+      } else if (auto* bl = dynamic_cast<ast::BooleanLiteralNode*>(
+                     expr->operand.get())) {
+        (void)bl;
+        target_type = type_converter_->get_i1_type();
+      } else if (auto* sl =
+                     dynamic_cast<ast::StringLiteralNode*>(expr->operand.get())) {
+        (void)sl;
+        target_type = type_converter_->get_ptr_type();
+      }
+
+      if (!target_type) {
+        codegen_error(
+            "SIZEOF requires a named value or literal operand (operand is not "
+            "evaluated)",
+            expr->position);
+        return nullptr;
+      }
+
+      uint64_t bytes = 0;
+      const llvm::DataLayout& dl =
+          module_manager_->get_module()->getDataLayout();
+      if (!dl.isDefault()) {
+        bytes = dl.getTypeAllocSize(target_type).getFixedSize();
+      } else if (target_type->isIntegerTy()) {
+        bytes = target_type->getIntegerBitWidth() / 8;
+      } else if (target_type->isPointerTy()) {
+        bytes = 8;
+      } else if (target_type->isFloatTy()) {
+        bytes = 4;
+      } else if (target_type->isDoubleTy()) {
+        bytes = 8;
+      } else {
+        codegen_error(
+            "SIZEOF requires a data layout or a primitive type",
+            expr->position);
+        return nullptr;
+      }
+      return llvm::ConstantInt::get(type_converter_->get_i64_type(), bytes);
+    }
+
+    default:
+      break;
   }
 
   llvm::Value* operand = generate_expression(expr->operand.get());
@@ -1894,6 +2716,8 @@ llvm::Value* LLVMCodeGenerator::generate_unary_op(ast::UnaryOpNode* expr) {
     return nullptr;
 
   switch (expr->op) {
+    case ast::UnaryOperator::PLUS:
+      return operand;
     case ast::UnaryOperator::MINUS:
       if (operand->getType()->isFloatingPointTy()) {
         return builder_->CreateFNeg(operand, "fneg");
@@ -1902,9 +2726,20 @@ llvm::Value* LLVMCodeGenerator::generate_unary_op(ast::UnaryOpNode* expr) {
       }
     case ast::UnaryOperator::LOGICAL_NOT:
       return builder_->CreateNot(operand, "not");
-    case ast::UnaryOperator::REF:
-    case ast::UnaryOperator::REF_MUT:
+    case ast::UnaryOperator::BITWISE_NOT:
+      return builder_->CreateNot(operand, "bnot");
+    case ast::UnaryOperator::MOVE:
       return operand;
+    case ast::UnaryOperator::TYPEOF:
+      codegen_error(
+          "typeof is a compile-time construct and is not supported by the "
+          "LLVM codegen",
+          expr->position);
+      return nullptr;
+    case ast::UnaryOperator::AWAIT:
+      codegen_error("await is not supported by the LLVM codegen",
+                    expr->position);
+      return nullptr;
     default:
       codegen_error("Unsupported unary operator", expr->position);
       return nullptr;
@@ -1915,18 +2750,75 @@ llvm::Value* LLVMCodeGenerator::generate_assignment(ast::AssignmentNode* expr) {
   if (!expr)
     return nullptr;
 
-  llvm::Value* value = generate_expression(expr->right.get());
-  if (!value)
-    return nullptr;
-
   llvm::Value* dst = generate_lvalue(expr->left.get());
   if (!dst) {
     codegen_error("Invalid assignment target", expr->position);
     return nullptr;
   }
 
-  create_store(value, dst);
-  return value;
+  if (expr->op == ast::AssignmentOperator::ASSIGN) {
+    llvm::Value* value = generate_expression(expr->right.get());
+    if (!value)
+      return nullptr;
+    create_store(value, dst);
+    return value;
+  }
+
+  // Compound assignment: a op= b  =>  a = a op b
+  llvm::Value* lhs = create_load(dst, "assign_lhs");
+  if (!lhs)
+    return nullptr;
+
+  llvm::Value* rhs = generate_expression(expr->right.get());
+  if (!rhs)
+    return nullptr;
+
+  ast::BinaryOperator bop;
+  switch (expr->op) {
+    case ast::AssignmentOperator::PLUS_ASSIGN:
+      bop = ast::BinaryOperator::ADD;
+      break;
+    case ast::AssignmentOperator::MINUS_ASSIGN:
+      bop = ast::BinaryOperator::SUBTRACT;
+      break;
+    case ast::AssignmentOperator::MULTIPLY_ASSIGN:
+      bop = ast::BinaryOperator::MULTIPLY;
+      break;
+    case ast::AssignmentOperator::DIVIDE_ASSIGN:
+      bop = ast::BinaryOperator::DIVIDE;
+      break;
+    case ast::AssignmentOperator::MODULO_ASSIGN:
+      bop = ast::BinaryOperator::MODULO;
+      break;
+    case ast::AssignmentOperator::BITWISE_AND_ASSIGN:
+      bop = ast::BinaryOperator::BITWISE_AND;
+      break;
+    case ast::AssignmentOperator::BITWISE_OR_ASSIGN:
+      bop = ast::BinaryOperator::BITWISE_OR;
+      break;
+    case ast::AssignmentOperator::BITWISE_XOR_ASSIGN:
+      bop = ast::BinaryOperator::BITWISE_XOR;
+      break;
+    case ast::AssignmentOperator::LEFT_SHIFT_ASSIGN:
+      bop = ast::BinaryOperator::LEFT_SHIFT;
+      break;
+    case ast::AssignmentOperator::RIGHT_SHIFT_ASSIGN:
+      bop = ast::BinaryOperator::RIGHT_SHIFT;
+      break;
+    case ast::AssignmentOperator::NULL_COALESCE_ASSIGN:
+      bop = ast::BinaryOperator::NULL_COALESCE;
+      break;
+    default:
+      codegen_error("Unsupported assignment operator", expr->position);
+      return nullptr;
+  }
+
+  llvm::Value* result = apply_binary_op(lhs, rhs, bop, expr->position);
+  if (!result)
+    return nullptr;
+
+  create_store(result, dst);
+  return result;
 }
 
 llvm::Value* LLVMCodeGenerator::generate_lvalue(ast::Expression* expr) {
@@ -1936,6 +2828,12 @@ llvm::Value* LLVMCodeGenerator::generate_lvalue(ast::Expression* expr) {
 
   if (auto* ident = dynamic_cast<ast::IdentifierNode*>(expr)) {
     auto it = named_values_.find(ident->name);
+    if (it == named_values_.end() && ident->name.find("::") != std::string::npos) {
+      std::string mangled = mangle_qualified_name(ident->name);
+      if (mangled != ident->name) {
+        it = named_values_.find(mangled);
+      }
+    }
     if (it == named_values_.end()) {
       codegen_error("Undefined variable: " + ident->name, ident->position);
       return nullptr;
@@ -2071,10 +2969,71 @@ llvm::Value* LLVMCodeGenerator::generate_call(ast::CallNode* expr) {
       llvm::Value* as_i64 = receiver;
       if (receiver->getType()->getIntegerBitWidth() != 64) {
         as_i64 = builder_->CreateSExt(receiver, type_converter_->get_i64_type(),
-                                     "sext_i64");
+                                      "sext_i64");
       }
       return builder_->CreateCall(itos, {as_i64}, "int_to_string");
     }
+
+    // Generic user-class method dispatch: obj.method(args)
+    llvm::Value* obj_ptr = generate_lvalue(member->object.get());
+    if (!obj_ptr) {
+      llvm::Value* obj_val = generate_expression(member->object.get());
+      if (!obj_val) {
+        return nullptr;
+      }
+      llvm::AllocaInst* temp =
+          create_entry_block_alloca(obj_val->getType(), "method_receiver");
+      create_store(obj_val, temp);
+      track_value_type(temp, obj_val->getType());
+      obj_ptr = temp;
+    }
+
+    llvm::Type* struct_type = get_pointee_type(obj_ptr);
+    if (struct_type && struct_type->isStructTy()) {
+      std::string struct_name = llvm::cast<llvm::StructType>(struct_type)->getName().str();
+      if (struct_name.find("class.") == 0) {
+        struct_name = struct_name.substr(6);
+      }
+      if (class_member_indices_.find(struct_name) != class_member_indices_.end()) {
+        std::string method_mangled =
+            mangle_qualified_name(struct_name + "::" + member->member);
+        auto m_it = functions_.find(method_mangled);
+        if (m_it == functions_.end()) {
+          codegen_error("Undefined method '" + member->member + "' on '" +
+                            struct_name + "'",
+                        expr->position);
+          return nullptr;
+        }
+        llvm::Function* method = m_it->second;
+
+        std::vector<llvm::Value*> args;
+        const bool passes_this =
+            (!method->isDeclaration() || method->arg_size() > 0) &&
+            method->arg_size() == expr->arguments.size() + 1;
+        if (passes_this) {
+          args.push_back(obj_ptr);
+        }
+        for (auto& arg : expr->arguments) {
+          llvm::Value* arg_val = generate_expression(arg.value.get());
+          if (!arg_val)
+            return nullptr;
+          args.push_back(arg_val);
+        }
+        if (method->arg_size() != args.size()) {
+          codegen_error("Method '" + member->member + "' expects " +
+                            std::to_string(method->arg_size()) +
+                            " argument(s) but got " +
+                            std::to_string(args.size()),
+                        expr->position);
+          return nullptr;
+        }
+        return builder_->CreateCall(method, args, "call");
+      }
+    }
+
+    codegen_error("Method call is only supported on class/struct values",
+                  expr->position);
+    return nullptr;
   }
 
   auto* callee_ident = dynamic_cast<ast::IdentifierNode*>(expr->callee.get());
@@ -2383,6 +3342,12 @@ llvm::Value* LLVMCodeGenerator::generate_identifier(ast::IdentifierNode* expr) {
     return nullptr;
 
   auto it = named_values_.find(expr->name);
+  if (it == named_values_.end() && expr->name.find("::") != std::string::npos) {
+    std::string mangled = mangle_qualified_name(expr->name);
+    if (mangled != expr->name) {
+      it = named_values_.find(mangled);
+    }
+  }
   if (it == named_values_.end()) {
     codegen_error("Undefined variable: " + expr->name, expr->position);
     return nullptr;
@@ -2457,55 +3422,153 @@ llvm::Value* LLVMCodeGenerator::generate_boolean_literal(
   return LLVMValueHelper::create_const_bool(context_, expr->value);
 }
 
+llvm::Value* LLVMCodeGenerator::generate_null_literal(
+    ast::NullLiteralNode* expr) {
+  if (!expr)
+    return nullptr;
+  return llvm::ConstantPointerNull::get(llvm::PointerType::get(context_, 0));
+}
+
+llvm::Value* LLVMCodeGenerator::generate_ternary(ast::TernaryNode* expr) {
+  if (!expr || !expr->condition || !expr->true_expr || !expr->false_expr) {
+    codegen_error("Invalid ternary expression", expr ? expr->position
+                                                     : Position());
+    return nullptr;
+  }
+
+  llvm::Value* cond = generate_expression(expr->condition.get());
+  if (!cond)
+    return nullptr;
+  if (!cond->getType()->isIntegerTy(1)) {
+    cond = builder_->CreateICmpNE(
+        cond, llvm::ConstantInt::get(cond->getType(), 0), "ternary_cond");
+  }
+
+  llvm::Function* fn = current_function_;
+  llvm::BasicBlock* then_bb = create_basic_block("ternary.true", fn);
+  llvm::BasicBlock* else_bb = create_basic_block("ternary.false", fn);
+  llvm::BasicBlock* merge_bb = create_basic_block("ternary.end", fn);
+
+  builder_->CreateCondBr(cond, then_bb, else_bb);
+
+  builder_->SetInsertPoint(then_bb);
+  llvm::Value* true_val = generate_expression(expr->true_expr.get());
+  if (!true_val)
+    return nullptr;
+  builder_->CreateBr(merge_bb);
+
+  builder_->SetInsertPoint(else_bb);
+  llvm::Value* false_val = generate_expression(expr->false_expr.get());
+  if (!false_val)
+    return nullptr;
+  builder_->CreateBr(merge_bb);
+
+  // Promote both results to a common numeric type before the PHI.
+  if (true_val->getType() != false_val->getType()) {
+    if (true_val->getType()->isPointerTy() ||
+        false_val->getType()->isPointerTy()) {
+      codegen_error(
+          "Ternary branches must have the same type (no pointer/int mixing)",
+          expr->position);
+      return nullptr;
+    }
+    true_val = LLVMValueHelper::promote_numeric(*builder_, true_val, false_val);
+    false_val = LLVMValueHelper::promote_numeric(*builder_, false_val,
+                                                 true_val);
+  }
+
+  builder_->SetInsertPoint(merge_bb);
+  llvm::PHINode* phi = builder_->CreatePHI(true_val->getType(), 2, "ternary");
+  phi->addIncoming(true_val, then_bb);
+  phi->addIncoming(false_val, else_bb);
+  return phi;
+}
+
 llvm::Value* LLVMCodeGenerator::generate_array_literal(
     ast::ArrayLiteralNode* expr) {
   if (!expr || expr->elements.empty())
     return nullptr;
 
-  std::vector<llvm::Constant*> const_elements;
-  llvm::Type* element_type = nullptr;
-
+  // Single pass: build all elements once, promote them to a common type, and
+  // emit into a freshly allocated array. All-constants still fold into a
+  // constant global/store without evaluating elements twice.
+  size_t n = expr->elements.size();
+  std::vector<llvm::Value*> values;
+  values.reserve(n);
   for (auto& elem : expr->elements) {
-    llvm::Value* elem_val = generate_expression(elem.get());
-    if (!elem_val)
+    llvm::Value* v = generate_expression(elem.get());
+    if (!v)
       return nullptr;
-    if (!element_type)
-      element_type = elem_val->getType();
+    values.push_back(v);
+  }
 
-    if (auto* const_elem = llvm::dyn_cast<llvm::Constant>(elem_val)) {
-      const_elements.push_back(const_elem);
-    } else {
-      llvm::ArrayType* array_type =
-          llvm::ArrayType::get(element_type, expr->elements.size());
-      llvm::AllocaInst* array_alloca =
-          create_entry_block_alloca(array_type, "array_lit");
-
-      for (size_t i = 0; i < expr->elements.size(); ++i) {
-        llvm::Value* elem_val = generate_expression(expr->elements[i].get());
-        if (!elem_val)
-          return nullptr;
-
-        std::vector<llvm::Value*> indices;
-        indices.push_back(
-            llvm::ConstantInt::get(type_converter_->get_i32_type(), 0));
-        indices.push_back(
-            llvm::ConstantInt::get(type_converter_->get_i32_type(), i));
-
-        llvm::Value* elem_ptr =
-            builder_->CreateGEP(array_type, array_alloca, indices);
-        create_store(elem_val, elem_ptr);
+  llvm::Type* element_type = values[0]->getType();
+  for (size_t i = 1; i < n; ++i) {
+    llvm::Type* t = values[i]->getType();
+    if (t == element_type)
+      continue;
+    if (t->isFloatingPointTy() || element_type->isFloatingPointTy()) {
+      element_type = llvm::Type::getDoubleTy(context_);
+      break;
+    }
+    if (t->isIntegerTy() && element_type->isIntegerTy()) {
+      if (t->getIntegerBitWidth() >
+          element_type->getIntegerBitWidth()) {
+        element_type = t;
       }
-      return array_alloca;
+      continue;
+    }
+    codegen_error("Array literal elements must share a common type",
+                  expr->position);
+    return nullptr;
+  }
+  if (values[0]->getType() != element_type) {
+    llvm::Value* rhs_zero = nullptr;
+    if (element_type->isIntegerTy()) {
+      rhs_zero = llvm::ConstantInt::get(element_type, 0);
+    } else {
+      rhs_zero = llvm::ConstantFP::get(
+          element_type, llvm::APFloat(0.0));
+    }
+    for (auto& v : values) {
+      if (v->getType() == element_type)
+        continue;
+      v = LLVMValueHelper::promote_numeric(*builder_, v, rhs_zero);
     }
   }
 
-  llvm::ArrayType* array_type =
-      llvm::ArrayType::get(element_type, const_elements.size());
-  llvm::Constant* const_array =
-      llvm::ConstantArray::get(array_type, const_elements);
+  bool all_const = true;
+  for (auto& v : values) {
+    if (!llvm::dyn_cast<llvm::Constant>(v)) {
+      all_const = false;
+      break;
+    }
+  }
+
+  llvm::ArrayType* array_type = llvm::ArrayType::get(element_type, n);
   llvm::AllocaInst* array_alloca =
-      create_entry_block_alloca(array_type, "const_array");
-  create_store(const_array, array_alloca);
+      create_entry_block_alloca(array_type, "array_lit");
+
+  if (all_const) {
+    std::vector<llvm::Constant*> const_values;
+    const_values.reserve(n);
+    for (auto& v : values) {
+      const_values.push_back(llvm::cast<llvm::Constant>(v));
+    }
+    llvm::Constant* const_array =
+        llvm::ConstantArray::get(array_type, const_values);
+    create_store(const_array, array_alloca);
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      llvm::Value* elem_ptr = builder_->CreateGEP(
+          array_type, array_alloca,
+          {llvm::ConstantInt::get(type_converter_->get_i32_type(), 0),
+           llvm::ConstantInt::get(type_converter_->get_i32_type(), i)},
+          "array_elem_ptr");
+      create_store(values[i], elem_ptr);
+    }
+  }
+
   return array_alloca;
 }
 
@@ -2541,9 +3604,16 @@ void LLVMCodeGenerator::generate_destructor_call(const std::string& var_name) {
 
   if (var_type->isStructTy()) {
     auto* struct_type = llvm::cast<llvm::StructType>(var_type);
-    std::string dtor_name = struct_type->getName().str() + "::~destructor";
-    auto dtor_it = functions_.find(dtor_name);
-    if (dtor_it != functions_.end()) {
+    std::string struct_name = struct_type->getName().str();
+    if (struct_name.find("class.") == 0) {
+      struct_name = struct_name.substr(6);
+    } else if (struct_name.find("struct.") == 0) {
+      struct_name = struct_name.substr(7);
+    } else if (struct_name.find("enum.") == 0) {
+      struct_name = struct_name.substr(5);
+    }
+    auto dtor_it = class_destructors_.find(struct_name);
+    if (dtor_it != class_destructors_.end() && dtor_it->second) {
       builder_->CreateCall(dtor_it->second, {var_ptr});
     }
   }
@@ -2721,8 +3791,18 @@ llvm::Value* LLVMCodeGenerator::create_load(llvm::Value* ptr,
   // Opaque pointers - retrieve tracked type
   llvm::Type* element_type = get_pointee_type(ptr);
   if (!element_type) {
-    // Fallback to i32 if type not tracked
-    element_type = type_converter_->get_i32_type();
+    // Last resort for allocas: the allocated type IS the type being stored.
+    if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(ptr)) {
+      element_type = alloca->getAllocatedType();
+    }
+  }
+  if (!element_type) {
+    // Never guess i32: a wrong-typed load silently corrupts data with opaque
+    // pointers. Reject loudly instead.
+    codegen_error(
+        "Cannot determine pointee type for load (type not tracked)",
+        Position());
+    return nullptr;
   }
   return builder_->CreateLoad(element_type, ptr, name);
 }
@@ -3056,6 +4136,47 @@ llvm::Function* LLVMCodeGenerator::get_int_to_string_function() {
   }
   functions_["sivert_int_to_string"] = f;
   return f;
+}
+
+llvm::Function* LLVMCodeGenerator::get_pow_function() {
+  auto* module = module_manager_->get_module();
+  llvm::Function* f = module->getFunction("llvm.pow.f64");
+  if (f) {
+    return f;
+  }
+  llvm::Type* d = llvm::Type::getDoubleTy(context_);
+  llvm::FunctionType* ft =
+      llvm::FunctionType::get(d, {d, d}, false);
+  f = llvm::Function::Create(ft, llvm::Function::ExternalLinkage,
+                             "llvm.pow.f64", module);
+  f->addFnAttr(llvm::Attribute::ReadNone);
+  return f;
+}
+
+std::string LLVMCodeGenerator::mangle_qualified_name(
+    const std::string& qualified_name) const {
+  // "Foo::bar" -> "3Foo3bar", "a::b::c" -> "1a1b1c", plain "main" -> "main"
+  if (qualified_name.find("::") == std::string::npos) {
+    return qualified_name;
+  }
+  std::string result;
+  size_t start = 0;
+  while (start <= qualified_name.size()) {
+    size_t sep = qualified_name.find("::", start);
+    std::string component =
+        (sep == std::string::npos)
+            ? qualified_name.substr(start)
+            : qualified_name.substr(start, sep - start);
+    if (!component.empty()) {
+      result += std::to_string(component.size());
+      result += component;
+    }
+    if (sep == std::string::npos) {
+      break;
+    }
+    start = sep + 2;
+  }
+  return result;
 }
 
 void LLVMCodeGenerator::codegen_error(const std::string& message,

@@ -50,6 +50,7 @@ class LLVMCodeGenerator : public CodeGenerator {
       named_value_types_;  // LLVM 21: Track types for opaque pointers
   std::unordered_map<std::string, llvm::Type*> named_pointer_pointee_types_;
   std::unordered_map<std::string, llvm::Function*> functions_;
+  std::unordered_map<std::string, llvm::Function*> class_destructors_;
   std::unordered_map<std::string, llvm::StructType*> classes_;
   std::unordered_map<std::string, std::unordered_map<std::string, unsigned>>
       class_member_indices_;
@@ -77,6 +78,9 @@ class LLVMCodeGenerator : public CodeGenerator {
   llvm::Function* generate_function_decl(ast::FunctionDeclNode* decl);
   llvm::Function* declare_function_prototype(ast::FunctionDeclNode* decl);
   llvm::StructType* generate_class_decl(ast::ClassDeclNode* decl);
+  llvm::Function* generate_method_function(ast::FunctionDeclNode* method,
+                                           const std::string& class_name,
+                                           llvm::StructType* struct_type);
   llvm::StructType* generate_struct_decl(ast::StructDeclNode* decl);
   llvm::Type* generate_enum_decl(ast::EnumDeclNode* decl);
   void generate_import_decl(ast::ImportDeclNode* decl);
@@ -90,6 +94,13 @@ class LLVMCodeGenerator : public CodeGenerator {
   void generate_return_stmt(ast::ReturnStmtNode* stmt);
   void generate_break_stmt(ast::BreakStmtNode* stmt);
   void generate_continue_stmt(ast::ContinueStmtNode* stmt);
+  void generate_loop_stmt(ast::LoopStmtNode* stmt);
+  void generate_match_stmt(ast::MatchStmtNode* stmt);
+  void generate_try_stmt(ast::TryStmtNode* stmt);
+  void generate_throw_stmt(ast::ThrowStmtNode* stmt);
+  void generate_array_destructuring(ast::ArrayDestructuringNode* stmt);
+  void generate_tuple_destructuring(ast::TupleDestructuringNode* stmt);
+  void generate_object_destructuring(ast::ObjectDestructuringNode* stmt);
 
   // Expression generation
   llvm::Value* generate_binary_op(ast::BinaryOpNode* expr);
@@ -104,6 +115,8 @@ class LLVMCodeGenerator : public CodeGenerator {
   llvm::Value* generate_string_literal(ast::StringLiteralNode* expr);
   llvm::Value* generate_boolean_literal(ast::BooleanLiteralNode* expr);
   llvm::Value* generate_array_literal(ast::ArrayLiteralNode* expr);
+  llvm::Value* generate_ternary(ast::TernaryNode* expr);
+  llvm::Value* generate_null_literal(ast::NullLiteralNode* expr);
 
   llvm::Value* generate_lvalue(ast::Expression* expr);
 
@@ -114,6 +127,12 @@ class LLVMCodeGenerator : public CodeGenerator {
                                       ast::BinaryOperator op);
   llvm::Value* generate_logical_op(llvm::Value* lhs, llvm::Value* rhs,
                                    ast::BinaryOperator op);
+  llvm::Value* apply_binary_op(llvm::Value* lhs, llvm::Value* rhs,
+                               ast::BinaryOperator op, const Position& pos);
+  llvm::Value* generate_power(llvm::Value* lhs, llvm::Value* rhs,
+                              const Position& pos);
+  llvm::Value* generate_cast_op(llvm::Value* value, llvm::Type* target_type,
+                                const Position& pos);
 
   // Memory management code generation
   void generate_memory_management(ast::ASTNode* node);
@@ -133,6 +152,7 @@ class LLVMCodeGenerator : public CodeGenerator {
   void create_store(llvm::Value* value, llvm::Value* ptr);
   llvm::BasicBlock* create_basic_block(const std::string& name,
                                        llvm::Function* func = nullptr);
+  std::string mangle_qualified_name(const std::string& qualified_name) const;
 
   // Opaque pointer type tracking
   void track_value_type(llvm::Value* value, llvm::Type* type);
@@ -168,9 +188,9 @@ class LLVMCodeGenerator : public CodeGenerator {
   llvm::Function* get_malloc_function();
   llvm::Function* get_free_function();
   llvm::Function* get_string_concat_function();
+  llvm::Function* get_pow_function();
   llvm::Function* get_array_new_function();
   llvm::Function* get_int_to_string_function();
-  llvm::Function* get_assert_function();
   llvm::Function* get_or_declare_panic_function();
 
   // Memory safety helpers

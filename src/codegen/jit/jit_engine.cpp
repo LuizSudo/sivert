@@ -51,7 +51,7 @@ bool JITEngine::add_module(std::unique_ptr<llvm::Module> module) {
     return false;
   }
 
-  if (optimize_) {
+  if (optimize_ && opt_level_ > 0) {
     optimize_module(module.get());
   }
 
@@ -126,10 +126,13 @@ void JITEngine::optimize_module(llvm::Module* module) {
   PB.registerLoopAnalyses(LAM);
   PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
-  // Build optimization pipeline for JIT (equivalent to O2)
-  // This provides a good balance between compile time and runtime performance
-  llvm::ModulePassManager MPM = PB.buildPerModuleDefaultPipeline(
-      llvm::OptimizationLevel::O2);
+  // Build optimization pipeline honoring the requested level.
+  llvm::ModulePassManager MPM;
+  if (opt_level_ <= 1) {
+    MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O1);
+  } else {
+    MPM = PB.buildPerModuleDefaultPipeline(llvm::OptimizationLevel::O2);
+  }
 
   // Run the optimization pipeline
   MPM.run(*module, MAM);
@@ -193,9 +196,30 @@ JITCompiledFunction JITCompiler::compile_function(
 }
 
 bool JITCompiler::execute_entry(llvm::Module* module,
-                                const std::string& func_name) {
+                                const std::string& func_name,
+                                unsigned opt_level) {
   if (!module) {
     std::cerr << "Error: Null module provided to execute_entry" << std::endl;
+    return false;
+  }
+
+  // Validate the entry point signature BEFORE running any JIT code.
+  auto* entry = module->getFunction(func_name);
+  if (!entry || entry->isDeclaration()) {
+    std::cerr << "Error: Entry function '" << func_name
+              << "' not found in module" << std::endl;
+    return false;
+  }
+  llvm::FunctionType* entry_type = entry->getFunctionType();
+  if (entry_type->getNumParams() != 0) {
+    std::cerr << "Error: Entry function '" << func_name
+              << "' must take no parameters" << std::endl;
+    return false;
+  }
+  if (!entry_type->getReturnType()->isVoidTy() &&
+      !entry_type->getReturnType()->isIntegerTy(32)) {
+    std::cerr << "Error: Entry function '" << func_name
+              << "' must return i32 or void" << std::endl;
     return false;
   }
 
@@ -207,9 +231,9 @@ bool JITCompiler::execute_entry(llvm::Module* module,
     return false;
   }
 
-  // Enable optimization for better performance
-  engine.enable_optimization(true);
-  engine.set_optimization_level(2);
+  // Enable optimization honoring the requested level
+  engine.enable_optimization(opt_level > 0);
+  engine.set_optimization_level(opt_level);
 
   // Clone module to avoid ownership issues
   auto cloned_module = llvm::CloneModule(*module);
@@ -235,15 +259,27 @@ bool JITCompiler::execute_entry(llvm::Module* module,
   }
 
   // Execute entry function
+  const bool returns_i32 = entry_type->getReturnType()->isIntegerTy(32);
   try {
-    int exit_code = entry_func();
+    if (returns_i32) {
+      int exit_code = entry_func();
 
-    if (exit_code != 0) {
-      std::cerr << "Warning: Main function returned non-zero exit code: "
-                << exit_code << std::endl;
+      if (exit_code != 0) {
+        std::cerr << "Warning: Main function returned non-zero exit code: "
+                  << exit_code << std::endl;
+      }
+
+      return exit_code == 0;
     }
 
-    return exit_code == 0;
+    auto void_entry = engine.get_function<void (*)()>(func_name);
+    if (!void_entry) {
+      std::cerr << "Error: Entry function not found ('" << func_name
+                << "'): " << engine.get_error() << std::endl;
+      return false;
+    }
+    void_entry();
+    return true;
   } catch (const std::exception& e) {
     std::cerr << "Error: Exception during JIT execution: " << e.what()
               << std::endl;
