@@ -91,7 +91,7 @@ TEST_F(SemanticAnalyzerTest, VariableShadowing) {
 // Function Declaration Tests
 TEST_F(SemanticAnalyzerTest, SimpleFunctionDeclaration) {
   auto ast = parse(R"(
-        fn add(a: i32, b: i32) -> i32 {
+        function add(a: i32, b: i32) -> i32 {
             return a + b
         }
     )");
@@ -107,7 +107,7 @@ TEST_F(SemanticAnalyzerTest, SimpleFunctionDeclaration) {
 
 TEST_F(SemanticAnalyzerTest, FunctionParameterScope) {
   auto ast = parse(R"(
-        fn test(x: i32) -> i32 {
+        function test(x: i32) -> i32 {
             return x + 1
         }
     )");
@@ -119,7 +119,7 @@ TEST_F(SemanticAnalyzerTest, FunctionParameterScope) {
 
 TEST_F(SemanticAnalyzerTest, FunctionReturnTypeMismatch) {
   auto ast = parse(R"(
-        fn test() -> i32 {
+        function test() -> i32 {
             return "hello"
         }
     )");
@@ -132,7 +132,7 @@ TEST_F(SemanticAnalyzerTest, FunctionReturnTypeMismatch) {
 
 TEST_F(SemanticAnalyzerTest, MissingReturnStatement) {
   auto ast = parse(R"(
-        fn test() -> i32 {
+        function test() -> i32 {
             let x = 42
         }
     )");
@@ -145,8 +145,8 @@ TEST_F(SemanticAnalyzerTest, MissingReturnStatement) {
 
 TEST_F(SemanticAnalyzerTest, FunctionOverloading) {
   auto ast = parse(R"(
-        fn add(a: i32, b: i32) -> i32 { return a + b }
-        fn add(a: f64, b: f64) -> f64 { return a + b }
+        function add(a: i32, b: i32) -> i32 { return a + b }
+        function add(a: f64, b: f64) -> f64 { return a + b }
     )");
   ASSERT_TRUE(ast != nullptr);
 
@@ -373,7 +373,7 @@ TEST_F(SemanticAnalyzerTest, MutableVariableAssignment) {
 // Generic Tests
 TEST_F(SemanticAnalyzerTest, GenericFunctionDeclaration) {
   auto ast = parse(R"(
-        fn identity<T>(x: T) -> T {
+        function identity<T>(x: T) -> T {
             return x
         }
     )");
@@ -399,7 +399,7 @@ TEST_F(SemanticAnalyzerTest, GenericStructDeclaration) {
 TEST_F(SemanticAnalyzerTest, TraitDeclaration) {
   auto ast = parse(R"(
         trait Drawable {
-            fn draw(&self) -> void
+            function draw(&self) -> void
         }
     )");
   ASSERT_TRUE(ast != nullptr);
@@ -411,13 +411,13 @@ TEST_F(SemanticAnalyzerTest, TraitDeclaration) {
 TEST_F(SemanticAnalyzerTest, TraitImplementation) {
   auto ast = parse(R"(
         trait Drawable {
-            fn draw(&self) -> void
+            function draw(&self) -> void
         }
         
         struct Circle { }
         
         impl Drawable for Circle {
-            fn draw(&self) -> void { }
+            function draw(&self) -> void { }
         }
     )");
   ASSERT_TRUE(ast != nullptr);
@@ -429,14 +429,14 @@ TEST_F(SemanticAnalyzerTest, TraitImplementation) {
 TEST_F(SemanticAnalyzerTest, IncompleteTraitImplementation) {
   auto ast = parse(R"(
         trait Drawable {
-            fn draw(&self) -> void
-            fn color(&self) -> string
+            function draw(&self) -> void
+            function color(&self) -> string
         }
         
         struct Circle { }
         
         impl Drawable for Circle {
-            fn draw(&self) -> void { }
+            function draw(&self) -> void { }
         }
     )");
   ASSERT_TRUE(ast != nullptr);

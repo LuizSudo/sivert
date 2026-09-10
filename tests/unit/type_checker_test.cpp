@@ -197,7 +197,7 @@ TEST_F(TypeCheckerTest, InvalidLogicalOperation) {
 // Function Type Checking
 TEST_F(TypeCheckerTest, FunctionReturnType) {
   auto ast = parse(R"(
-        fn add(a: i32, b: i32) -> i32 {
+        function add(a: i32, b: i32) -> i32 {
             return a + b
         }
     )");
@@ -209,7 +209,7 @@ TEST_F(TypeCheckerTest, FunctionReturnType) {
 
 TEST_F(TypeCheckerTest, FunctionReturnTypeMismatch) {
   auto ast = parse(R"(
-        fn test() -> i32 {
+        function test() -> i32 {
             return "error"
         }
     )");
@@ -221,7 +221,7 @@ TEST_F(TypeCheckerTest, FunctionReturnTypeMismatch) {
 
 TEST_F(TypeCheckerTest, FunctionParameterTypeChecking) {
   auto ast = parse(R"(
-        fn square(x: i32) -> i32 {
+        function square(x: i32) -> i32 {
             return x * x
         }
         let result = square(5)
@@ -234,7 +234,7 @@ TEST_F(TypeCheckerTest, FunctionParameterTypeChecking) {
 
 TEST_F(TypeCheckerTest, FunctionCallArgumentMismatch) {
   auto ast = parse(R"(
-        fn test(x: i32) -> i32 { return x }
+        function test(x: i32) -> i32 { return x }
         let result = test("wrong")
     )");
   ASSERT_TRUE(ast != nullptr);
@@ -245,7 +245,7 @@ TEST_F(TypeCheckerTest, FunctionCallArgumentMismatch) {
 
 TEST_F(TypeCheckerTest, FunctionCallArgumentCountMismatch) {
   auto ast = parse(R"(
-        fn add(a: i32, b: i32) -> i32 { return a + b }
+        function add(a: i32, b: i32) -> i32 { return a + b }
         let result = add(1, 2, 3)
     )");
   ASSERT_TRUE(ast != nullptr);
@@ -390,7 +390,7 @@ TEST_F(TypeCheckerTest, ResultTypeErr) {
 // Generic Type Checking
 TEST_F(TypeCheckerTest, GenericFunctionInference) {
   auto ast = parse(R"(
-        fn identity<T>(x: T) -> T { return x }
+        function identity<T>(x: T) -> T { return x }
         let x = identity(42)
     )");
   ASSERT_TRUE(ast != nullptr);
@@ -414,13 +414,13 @@ TEST_F(TypeCheckerTest, GenericStructInstantiation) {
 TEST_F(TypeCheckerTest, TraitMethodCallTypeCheck) {
   auto ast = parse(R"(
         trait Printable {
-            fn print(&self) -> void
+            function print(&self) -> void
         }
         
         struct Message { text: string }
         
         impl Printable for Message {
-            fn print(&self) -> void { }
+            function print(&self) -> void { }
         }
     )");
   ASSERT_TRUE(ast != nullptr);

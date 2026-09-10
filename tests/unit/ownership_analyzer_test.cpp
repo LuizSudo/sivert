@@ -77,7 +77,7 @@ TEST_F(OwnershipAnalyzerTest, CopySemantics) {
 // Function Parameter Ownership
 TEST_F(OwnershipAnalyzerTest, FunctionTakesOwnership) {
   auto ast = parse(R"(
-        fn consume(v: Vec<i32>) -> void { }
+        function consume(v: Vec<i32>) -> void { }
         
         let x = vec![1, 2, 3]
         consume(x)
@@ -90,7 +90,7 @@ TEST_F(OwnershipAnalyzerTest, FunctionTakesOwnership) {
 
 TEST_F(OwnershipAnalyzerTest, UseAfterFunctionMove) {
   auto ast = parse(R"(
-        fn consume(v: Vec<i32>) -> void { }
+        function consume(v: Vec<i32>) -> void { }
         
         let x = vec![1, 2, 3]
         consume(x)
@@ -105,7 +105,7 @@ TEST_F(OwnershipAnalyzerTest, UseAfterFunctionMove) {
 
 TEST_F(OwnershipAnalyzerTest, BorrowInFunctionParameter) {
   auto ast = parse(R"(
-        fn use_ref(v: &Vec<i32>) -> void { }
+        function use_ref(v: &Vec<i32>) -> void { }
         
         let x = vec![1, 2, 3]
         use_ref(&x)
@@ -121,7 +121,7 @@ TEST_F(OwnershipAnalyzerTest, BorrowInFunctionParameter) {
 // Return Value Ownership
 TEST_F(OwnershipAnalyzerTest, FunctionReturnsOwnership) {
   auto ast = parse(R"(
-        fn create() -> Vec<i32> {
+        function create() -> Vec<i32> {
             let v = vec![1, 2, 3]
             return v
         }
@@ -136,7 +136,7 @@ TEST_F(OwnershipAnalyzerTest, FunctionReturnsOwnership) {
 
 TEST_F(OwnershipAnalyzerTest, ReturnLocalReference) {
   auto ast = parse(R"(
-        fn dangling() -> &i32 {
+        function dangling() -> &i32 {
             let x = 42
             return &x
         }
@@ -253,7 +253,7 @@ TEST_F(OwnershipAnalyzerTest, PartialMove) {
 // Loop Ownership
 TEST_F(OwnershipAnalyzerTest, MoveInLoop) {
   auto ast = parse(R"(
-        fn consume(x: Vec<i32>) -> void { }
+        function consume(x: Vec<i32>) -> void { }
         
         let v = vec![1, 2, 3]
         for i in 0..3 {
@@ -269,7 +269,7 @@ TEST_F(OwnershipAnalyzerTest, MoveInLoop) {
 
 TEST_F(OwnershipAnalyzerTest, BorrowInLoop) {
   auto ast = parse(R"(
-        fn use_ref(x: &Vec<i32>) -> void { }
+        function use_ref(x: &Vec<i32>) -> void { }
         
         let v = vec![1, 2, 3]
         for i in 0..3 {
@@ -357,7 +357,7 @@ TEST_F(OwnershipAnalyzerTest, NestedStructOwnership) {
 
 TEST_F(OwnershipAnalyzerTest, ConditionalReturn) {
   auto ast = parse(R"(
-        fn get_vec(flag: bool) -> Vec<i32> {
+        function get_vec(flag: bool) -> Vec<i32> {
             let v1 = vec![1, 2, 3]
             let v2 = vec![4, 5, 6]
             if flag {

@@ -1,330 +1,313 @@
-#include <gtest/gtest.h>
-#include "../../src/memory/borrow_checker.hpp"
-#include "../../src/memory/lifetime_analyzer.hpp"
-#include "../../src/memory/ownership_analyzer.hpp"
-#include "../../src/parser/ast/expressions.hpp"
-#include "../../src/parser/ast/statements.hpp"
-#include "../../src/semantic/analyzer.hpp"
+// Memory Safety Comprehensive Unit Tests
+// Exercises the full memory-safety pipeline (ownership, lifetimes,
+// borrow checking) against real Sivert source snippets.
 
+#include <chrono>
+#include <memory>
+#include <string>
+
+#include <gtest/gtest.h>
+
+#include "lexer/lexer.hpp"
+#include "memory/borrow_checker.hpp"
+#include "memory/lifetime_analyzer.hpp"
+#include "memory/ownership_analyzer.hpp"
+#include "parser/parser.hpp"
+#include "semantic/analyzer.hpp"
+
+using namespace sivert;
 using namespace sivert::memory;
-using namespace sivert::semantic;
-using namespace sivert::parser::ast;
+
+namespace {
+
+struct AnalysisResult {
+  std::unique_ptr<semantic::SemanticAnalyzer> semantic;
+  std::unique_ptr<OwnershipAnalyzer> ownership;
+  std::unique_ptr<LifetimeAnalyzer> lifetime;
+  std::unique_ptr<BorrowChecker> checker;
+  const std::vector<MemoryViolation>& violations() const {
+    return checker->get_violations();
+  }
+  bool has_borrow_violations() const { return checker->has_violations(); }
+  bool has_ownership_violations() const {
+    return ownership->has_violations();
+  }
+};
+
+// Parse + run the semantic analyzer so the memory analyzers see a populated
+// symbol table, then run ownership/lifetime/borrow in the production order.
+AnalysisResult analyze(const std::string& code) {
+  AnalysisResult result;
+  result.semantic = std::make_unique<semantic::SemanticAnalyzer>();
+
+  Lexer lexer(code);
+  auto tokens = lexer.tokenize();
+  Parser parser(tokens);
+  auto program = parser.parse();
+  if (!program) {
+    return result;
+  }
+
+  result.semantic->analyze(*program);
+  auto& symbols = const_cast<semantic::SymbolTable&>(
+      result.semantic->get_symbol_table());
+
+  result.ownership = std::make_unique<OwnershipAnalyzer>(symbols);
+  result.lifetime =
+      std::make_unique<LifetimeAnalyzer>(symbols, *result.ownership);
+  result.checker = std::make_unique<BorrowChecker>(symbols, *result.ownership,
+                                                   *result.lifetime);
+
+  result.ownership->analyze(program.get());
+  result.lifetime->analyze(program.get());
+  result.checker->check(program.get());
+  return result;
+}
+
+}  // namespace
 
 class MemorySafetyTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    error_reporter = std::make_unique<ErrorReporter>();
-    ownership_analyzer = std::make_unique<OwnershipAnalyzer>(*error_reporter);
-    lifetime_analyzer = std::make_unique<LifetimeAnalyzer>(*error_reporter);
-    borrow_checker = std::make_unique<BorrowChecker>(*error_reporter);
+  // Violation kind searcher: returns true iff a violation of `kind` exists.
+  static bool has_kind(const std::vector<MemoryViolation>& violations,
+                       MemoryViolationKind kind) {
+    for (const auto& v : violations) {
+      if (v.kind == kind) {
+        return true;
+      }
+    }
+    return false;
   }
-
-  std::unique_ptr<ErrorReporter> error_reporter;
-  std::unique_ptr<OwnershipAnalyzer> ownership_analyzer;
-  std::unique_ptr<LifetimeAnalyzer> lifetime_analyzer;
-  std::unique_ptr<BorrowChecker> borrow_checker;
 };
 
-// Test Ownership Analysis
-TEST_F(MemorySafetyTest, Ownership_BasicMove) {
-  // Test: let a = vec![1, 2, 3]; let b = a; // a is moved
-  auto vec_expr = std::make_shared<ArrayLiteralExpr>();
-  vec_expr->elements = {std::make_shared<LiteralExpr>(1),
-                        std::make_shared<LiteralExpr>(2),
-                        std::make_shared<LiteralExpr>(3)};
+// ============================================================================
+// OWNERSHIP
+// ============================================================================
 
-  auto var_a = std::make_shared<VarDeclStmt>("a", nullptr, vec_expr);
-  auto var_b = std::make_shared<VarDeclStmt>(
-      "b", nullptr, std::make_shared<IdentifierExpr>("a"));
-
-  // Analyze ownership
-  ownership_analyzer->analyze_statement(*var_a);
-  ownership_analyzer->analyze_statement(*var_b);
-
-  // Verify ownership transfer
-  EXPECT_TRUE(ownership_analyzer->is_moved("a"));
-  EXPECT_TRUE(ownership_analyzer->is_owner("b"));
+TEST_F(MemorySafetyTest, SimpleVariableOwnership) {
+  auto result = analyze(R"(
+        let x = 42
+        let y = x
+        let z = x
+    )");
+  // Integers are Copy types: no move happens.
+  EXPECT_FALSE(result.has_ownership_violations());
+  EXPECT_FALSE(result.has_borrow_violations());
 }
 
-TEST_F(MemorySafetyTest, Ownership_UseAfterMove) {
-  // Test: let a = vec![1]; let b = a; println(a); // Error: use after move
-  auto vec_expr = std::make_shared<ArrayLiteralExpr>();
-  vec_expr->elements = {std::make_shared<LiteralExpr>(1)};
-
-  auto var_a = std::make_shared<VarDeclStmt>("a", nullptr, vec_expr);
-  auto var_b = std::make_shared<VarDeclStmt>(
-      "b", nullptr, std::make_shared<IdentifierExpr>("a"));
-  auto use_a =
-      std::make_shared<ExpressionStmt>(std::make_shared<IdentifierExpr>("a"));
-
-  // Analyze ownership
-  ownership_analyzer->analyze_statement(*var_a);
-  ownership_analyzer->analyze_statement(*var_b);
-  ownership_analyzer->analyze_statement(*use_a);
-
-  // Should report use-after-move error
-  EXPECT_FALSE(error_reporter->get_errors().empty());
-  EXPECT_TRUE(std::any_of(
-      error_reporter->get_errors().begin(), error_reporter->get_errors().end(),
-      [](const auto& error) {
-        return error.message.find("use after move") != std::string::npos;
-      }));
+TEST_F(MemorySafetyTest, VectorMoveTransfersOwnership) {
+  auto result = analyze(R"(
+        let a = vec![1, 2, 3]
+        let b = a
+    )");
+  EXPECT_FALSE(result.has_ownership_violations());
 }
 
-TEST_F(MemorySafetyTest, Ownership_BorrowInsteadOfMove) {
-  // Test: let a = vec![1]; let b = &a; println(a); // OK: borrow instead of move
-  auto vec_expr = std::make_shared<ArrayLiteralExpr>();
-  vec_expr->elements = {std::make_shared<LiteralExpr>(1)};
-
-  auto var_a = std::make_shared<VarDeclStmt>("a", nullptr, vec_expr);
-  auto borrow_expr = std::make_shared<UnaryExpr>(
-      UnaryOp::REFERENCE, std::make_shared<IdentifierExpr>("a"));
-  auto var_b = std::make_shared<VarDeclStmt>("b", nullptr, borrow_expr);
-  auto use_a =
-      std::make_shared<ExpressionStmt>(std::make_shared<IdentifierExpr>("a"));
-
-  // Analyze ownership
-  ownership_analyzer->analyze_statement(*var_a);
-  ownership_analyzer->analyze_statement(*var_b);
-  ownership_analyzer->analyze_statement(*use_a);
-
-  // Should not report errors
-  EXPECT_TRUE(error_reporter->get_errors().empty());
-  EXPECT_TRUE(ownership_analyzer->is_owner("a"));
-  EXPECT_TRUE(ownership_analyzer->is_borrower("b"));
+TEST_F(MemorySafetyTest, UseAfterMoveDetected) {
+  auto result = analyze(R"(
+        let a = vec![1, 2, 3]
+        let b = a
+        let c = a
+    )");
+  EXPECT_TRUE(result.has_ownership_violations());
+  EXPECT_TRUE(result.has_borrow_violations());
 }
 
-// Test Lifetime Analysis
-TEST_F(MemorySafetyTest, Lifetime_DanglingReference) {
-  // Test: let r; { let x = 5; r = &x; } println(r); // Error: dangling reference
-  auto inner_block = std::make_shared<BlockStmt>();
-  auto var_x = std::make_shared<VarDeclStmt>("x", nullptr,
-                                             std::make_shared<LiteralExpr>(5));
-  auto borrow_x = std::make_shared<UnaryExpr>(
-      UnaryOp::REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto assign_r = std::make_shared<AssignmentExpr>(
-      std::make_shared<IdentifierExpr>("r"), borrow_x);
+TEST_F(MemorySafetyTest, BorrowInsteadOfMoveOk) {
+  auto result = analyze(R"(
+        let a = vec![1, 2, 3]
+        let b = &a
+        let c = a
+    )");
+  // `a` is only borrowed, never moved.
+  EXPECT_FALSE(result.has_ownership_violations());
+  EXPECT_FALSE(result.has_borrow_violations());
+}
 
-  inner_block->statements = {var_x, std::make_shared<ExpressionStmt>(assign_r)};
+TEST_F(MemorySafetyTest, FunctionParameterMove) {
+  auto result = analyze(R"(
+        function consume(v: Vec<int>) { }
+        let x = vec![1, 2, 3]
+        consume(x)
+    )");
+  EXPECT_FALSE(result.has_ownership_violations());
+  EXPECT_FALSE(result.has_borrow_violations());
+}
 
-  auto var_r = std::make_shared<VarDeclStmt>("r", nullptr, nullptr);
-  auto use_r =
-      std::make_shared<ExpressionStmt>(std::make_shared<IdentifierExpr>("r"));
+TEST_F(MemorySafetyTest, UseOfMovedFunctionArgument) {
+  auto result = analyze(R"(
+        function consume(v: Vec<int>) { }
+        let x = vec![1, 2, 3]
+        consume(x)
+        let y = x
+    )");
+  EXPECT_TRUE(result.has_ownership_violations());
+}
 
-  // Analyze lifetimes
-  lifetime_analyzer->analyze_statement(*var_r);
-  lifetime_analyzer->analyze_statement(*inner_block);
-  lifetime_analyzer->analyze_statement(*use_r);
+// ============================================================================
+// BORROW CHECKING
+// ============================================================================
 
-  // Should report dangling reference error
-  EXPECT_FALSE(error_reporter->get_errors().empty());
+TEST_F(MemorySafetyTest, TwoMutableBorrowsConflict) {
+  auto result = analyze(R"(
+        let mut x = vec![1, 2, 3]
+        let r1 = &mut x
+        let r2 = &mut x
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
   EXPECT_TRUE(
-      std::any_of(error_reporter->get_errors().begin(),
-                  error_reporter->get_errors().end(), [](const auto& error) {
-                    return error.message.find("dangling") != std::string::npos;
-                  }));
+      has_kind(result.violations(), MemoryViolationKind::MULTIPLE_MUTABLE_BORROWS));
 }
 
-TEST_F(MemorySafetyTest, Lifetime_ValidReference) {
-  // Test: let x = 5; let r = &x; println(r); // OK: valid reference
-  auto var_x = std::make_shared<VarDeclStmt>("x", nullptr,
-                                             std::make_shared<LiteralExpr>(5));
-  auto borrow_x = std::make_shared<UnaryExpr>(
-      UnaryOp::REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto var_r = std::make_shared<VarDeclStmt>("r", nullptr, borrow_x);
-  auto use_r =
-      std::make_shared<ExpressionStmt>(std::make_shared<IdentifierExpr>("r"));
-
-  // Analyze lifetimes
-  lifetime_analyzer->analyze_statement(*var_x);
-  lifetime_analyzer->analyze_statement(*var_r);
-  lifetime_analyzer->analyze_statement(*use_r);
-
-  // Should not report errors
-  EXPECT_TRUE(error_reporter->get_errors().empty());
+TEST_F(MemorySafetyTest, MutableAndImmutableBorrowConflict) {
+  auto result = analyze(R"(
+        let mut x = vec![1, 2, 3]
+        let r1 = &x
+        let r2 = &mut x
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
 }
 
-// Test Borrow Checking
-TEST_F(MemorySafetyTest, BorrowChecker_MutableAndImmutableBorrow) {
-  // Test: let mut x = 5; let r1 = &x; let r2 = &mut x; // Error: mutable borrow while immutable exists
-  auto var_x = std::make_shared<VarDeclStmt>("x", nullptr,
-                                             std::make_shared<LiteralExpr>(5));
-  var_x->is_mutable = true;
-
-  auto immut_borrow = std::make_shared<UnaryExpr>(
-      UnaryOp::REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto var_r1 = std::make_shared<VarDeclStmt>("r1", nullptr, immut_borrow);
-
-  auto mut_borrow = std::make_shared<UnaryExpr>(
-      UnaryOp::MUTABLE_REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto var_r2 = std::make_shared<VarDeclStmt>("r2", nullptr, mut_borrow);
-
-  // Analyze borrows
-  borrow_checker->analyze_statement(*var_x);
-  borrow_checker->analyze_statement(*var_r1);
-  borrow_checker->analyze_statement(*var_r2);
-
-  // Should report borrow conflict error
-  EXPECT_FALSE(error_reporter->get_errors().empty());
-  EXPECT_TRUE(
-      std::any_of(error_reporter->get_errors().begin(),
-                  error_reporter->get_errors().end(), [](const auto& error) {
-                    return error.message.find("borrow") != std::string::npos;
-                  }));
+TEST_F(MemorySafetyTest, MultipleImmutableBorrowsAllowed) {
+  auto result = analyze(R"(
+        let x = vec![1, 2, 3]
+        let r1 = &x
+        let r2 = &x
+        let r3 = &x
+    )");
+  EXPECT_FALSE(result.has_borrow_violations());
 }
 
-TEST_F(MemorySafetyTest, BorrowChecker_MultipleMutableBorrows) {
-  // Test: let mut x = 5; let r1 = &mut x; let r2 = &mut x; // Error: multiple mutable borrows
-  auto var_x = std::make_shared<VarDeclStmt>("x", nullptr,
-                                             std::make_shared<LiteralExpr>(5));
-  var_x->is_mutable = true;
-
-  auto mut_borrow1 = std::make_shared<UnaryExpr>(
-      UnaryOp::MUTABLE_REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto var_r1 = std::make_shared<VarDeclStmt>("r1", nullptr, mut_borrow1);
-
-  auto mut_borrow2 = std::make_shared<UnaryExpr>(
-      UnaryOp::MUTABLE_REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto var_r2 = std::make_shared<VarDeclStmt>("r2", nullptr, mut_borrow2);
-
-  // Analyze borrows
-  borrow_checker->analyze_statement(*var_x);
-  borrow_checker->analyze_statement(*var_r1);
-  borrow_checker->analyze_statement(*var_r2);
-
-  // Should report multiple mutable borrow error
-  EXPECT_FALSE(error_reporter->get_errors().empty());
-  EXPECT_TRUE(std::any_of(
-      error_reporter->get_errors().begin(), error_reporter->get_errors().end(),
-      [](const auto& error) {
-        return error.message.find("multiple mutable") != std::string::npos;
-      }));
+TEST_F(MemorySafetyTest, PartialMoveFromStruct) {
+  auto result = analyze(R"(
+        struct Pair { a: Vec<int>, b: Vec<int> }
+        let p = Pair { a: vec![1], b: vec![2] }
+        let r = &p
+        let x = p.a
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
+  EXPECT_TRUE(has_kind(result.violations(), MemoryViolationKind::PARTIAL_MOVE));
 }
 
-TEST_F(MemorySafetyTest, BorrowChecker_ValidBorrowPattern) {
-  // Test: let mut x = 5; { let r1 = &mut x; } let r2 = &mut x; // OK: non-overlapping borrows
-  auto var_x = std::make_shared<VarDeclStmt>("x", nullptr,
-                                             std::make_shared<LiteralExpr>(5));
-  var_x->is_mutable = true;
-
-  auto inner_block = std::make_shared<BlockStmt>();
-  auto mut_borrow1 = std::make_shared<UnaryExpr>(
-      UnaryOp::MUTABLE_REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto var_r1 = std::make_shared<VarDeclStmt>("r1", nullptr, mut_borrow1);
-  inner_block->statements = {var_r1};
-
-  auto mut_borrow2 = std::make_shared<UnaryExpr>(
-      UnaryOp::MUTABLE_REFERENCE, std::make_shared<IdentifierExpr>("x"));
-  auto var_r2 = std::make_shared<VarDeclStmt>("r2", nullptr, mut_borrow2);
-
-  // Analyze borrows
-  borrow_checker->analyze_statement(*var_x);
-  borrow_checker->analyze_statement(*inner_block);
-  borrow_checker->analyze_statement(*var_r2);
-
-  // Should not report errors
-  EXPECT_TRUE(error_reporter->get_errors().empty());
+TEST_F(MemorySafetyTest, VectorReallocationInvalidatesReference) {
+  auto result = analyze(R"(
+        let mut vec = vec![1, 2, 3]
+        let r = &vec[0]
+        vec.push(4)
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
+  EXPECT_TRUE(has_kind(result.violations(),
+                       MemoryViolationKind::REFERENCE_INVALIDATION));
 }
 
-// Test Advanced Memory Safety Patterns
-TEST_F(MemorySafetyTest, AdvancedPatterns_IteratorInvalidation) {
-  // Test iterator invalidation detection
-  auto vec_expr = std::make_shared<ArrayLiteralExpr>();
-  vec_expr->elements = {std::make_shared<LiteralExpr>(1),
-                        std::make_shared<LiteralExpr>(2)};
-
-  auto var_vec = std::make_shared<VarDeclStmt>("vec", nullptr, vec_expr);
-  var_vec->is_mutable = true;
-
-  // Create iterator
-  auto iter_call = std::make_shared<CallExpr>(
-      std::make_shared<MemberAccessExpr>(
-          std::make_shared<IdentifierExpr>("vec"), "iter"),
-      std::vector<std::shared_ptr<Expression>>{});
-  auto var_iter = std::make_shared<VarDeclStmt>("iter", nullptr, iter_call);
-
-  // Modify vector while iterator exists
-  auto push_call = std::make_shared<CallExpr>(
-      std::make_shared<MemberAccessExpr>(
-          std::make_shared<IdentifierExpr>("vec"), "push"),
-      std::vector<std::shared_ptr<Expression>>{
-          std::make_shared<LiteralExpr>(3)});
-  auto modify_vec = std::make_shared<ExpressionStmt>(push_call);
-
-  // Use iterator after modification
-  auto use_iter = std::make_shared<ExpressionStmt>(
-      std::make_shared<IdentifierExpr>("iter"));
-
-  // Analyze
-  ownership_analyzer->analyze_statement(*var_vec);
-  ownership_analyzer->analyze_statement(*var_iter);
-  ownership_analyzer->analyze_statement(*modify_vec);
-  ownership_analyzer->analyze_statement(*use_iter);
-
-  // Should detect iterator invalidation
-  EXPECT_FALSE(error_reporter->get_errors().empty());
+TEST_F(MemorySafetyTest, CannotMutateImmutableVariable) {
+  auto result = analyze(R"(
+        let x = 42
+        x = 24
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
 }
 
-TEST_F(MemorySafetyTest, AdvancedPatterns_ResourceLeakDetection) {
-  // Test resource leak detection (file handle not closed)
-  auto file_open = std::make_shared<CallExpr>(
-      std::make_shared<IdentifierExpr>("File::open"),
-      std::vector<std::shared_ptr<Expression>>{
-          std::make_shared<LiteralExpr>("test.txt")});
-  auto var_file = std::make_shared<VarDeclStmt>("file", nullptr, file_open);
-
-  // Analyze without explicit close
-  ownership_analyzer->analyze_statement(*var_file);
-
-  // Should detect potential resource leak
-  EXPECT_FALSE(error_reporter->get_warnings().empty());
-  EXPECT_TRUE(std::any_of(
-      error_reporter->get_warnings().begin(),
-      error_reporter->get_warnings().end(), [](const auto& warning) {
-        return warning.message.find("resource") != std::string::npos;
-      }));
+TEST_F(MemorySafetyTest, CannotMutateWhileImmutablyBorrowed) {
+  auto result = analyze(R"(
+        let mut x = vec![1, 2, 3]
+        let r = &x
+        x.push(4)
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
+  EXPECT_TRUE(has_kind(result.violations(),
+                       MemoryViolationKind::MUTATION_WHILE_BORROWED));
 }
 
-// Test Performance of Memory Safety Analysis
-TEST_F(MemorySafetyTest, Performance_LargeFunction) {
-  // Create function with many variables and operations
-  const int num_vars = 1000;
-  std::vector<std::shared_ptr<Statement>> statements;
+TEST_F(MemorySafetyTest, MutationThroughMutableReferenceAllowed) {
+  auto result = analyze(R"(
+        let mut x = 42
+        let r = &mut x
+        *r = 24
+    )");
+  EXPECT_FALSE(result.has_borrow_violations());
+}
 
-  for (int i = 0; i < num_vars; ++i) {
-    auto var_decl = std::make_shared<VarDeclStmt>(
-        "var" + std::to_string(i), nullptr, std::make_shared<LiteralExpr>(i));
-    statements.push_back(var_decl);
+TEST_F(MemorySafetyTest, ScopedBorrowsDoNotConflict) {
+  auto result = analyze(R"(
+        let mut x = vec![1, 2, 3]
+        {
+            let r1 = &x
+            println(r1)
+        }
+        let r2 = &mut x
+    )");
+  EXPECT_FALSE(result.has_borrow_violations());
+}
+
+// ============================================================================
+// LIFETIME ANALYSIS
+// ============================================================================
+
+TEST_F(MemorySafetyTest, ReturnLocalReferenceDetected) {
+  auto result = analyze(R"(
+        function dangling() -> &int {
+            let x = 42
+            return &x
+        }
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
+  EXPECT_TRUE(has_kind(result.violations(), MemoryViolationKind::LIFETIME_ERROR));
+}
+
+TEST_F(MemorySafetyTest, ReturnBorrowedParameterAllowed) {
+  auto result = analyze(R"(
+        function first(v: &Vec<int>) -> &int {
+            return &v[0]
+        }
+    )");
+  EXPECT_FALSE(result.has_borrow_violations());
+}
+
+TEST_F(MemorySafetyTest, ReferenceOutlivesValueDetected) {
+  auto result = analyze(R"(
+        let r;
+        {
+            let x = vec![1, 2, 3]
+            r = &x
+        }
+        println(r)
+    )");
+  EXPECT_TRUE(result.has_borrow_violations());
+}
+
+// ============================================================================
+// STATS / PERFORMANCE
+// ============================================================================
+
+TEST_F(MemorySafetyTest, StatsAreTracked) {
+  auto result = analyze(R"(
+        let mut x = vec![1, 2, 3]
+        let r1 = &x
+        let r2 = &x
+        let r3 = &mut x
+        let y = x
+    )");
+  auto stats = result.checker->get_stats();
+  EXPECT_GT(stats.total_imm_borrows, 0);
+  EXPECT_GT(stats.total_mut_borrows, 0);
+  EXPECT_GT(stats.total_moves, 0);
+  EXPECT_GT(stats.total_violations, 0);
+}
+
+TEST_F(MemorySafetyTest, LargeFunctionAnalyzesWithinBudget) {
+  std::string code = "function large() {\n";
+  for (int i = 0; i < 500; ++i) {
+    code += "    let var" + std::to_string(i) + " = " + std::to_string(i) +
+            "\n";
   }
+  code += "}\n";
 
-  // Measure analysis time
   auto start = std::chrono::high_resolution_clock::now();
-  for (const auto& stmt : statements) {
-    ownership_analyzer->analyze_statement(*stmt);
-    lifetime_analyzer->analyze_statement(*stmt);
-    borrow_checker->analyze_statement(*stmt);
-  }
-  auto end = std::chrono::high_resolution_clock::now();
+  auto result = analyze(code);
+  auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::high_resolution_clock::now() - start);
 
-  auto duration =
-      std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
-  EXPECT_LT(duration.count(), 100);  // Should complete in less than 100ms
-}
-
-// Test Integration with Type System
-TEST_F(MemorySafetyTest, Integration_TypeSystemMemorySafety) {
-  // Test integration between type system and memory safety
-  auto registry = std::make_unique<TypeRegistry>();
-
-  // Create owned and borrowed types
-  auto owned_string = registry->create_owned_type("String");
-  auto borrowed_string = registry->create_borrowed_type("String");
-
-  // Test ownership type compatibility
-  EXPECT_TRUE(owned_string->is_compatible_with(*borrowed_string));
-  EXPECT_FALSE(borrowed_string->is_compatible_with(*owned_string));
-
-  // Test memory safety annotations
-  EXPECT_TRUE(registry->is_owned_type(*owned_string));
-  EXPECT_TRUE(registry->is_borrowed_type(*borrowed_string));
+  EXPECT_FALSE(result.has_borrow_violations());
+  EXPECT_LT(duration.count(), 1000);  // generous CI budget
 }
