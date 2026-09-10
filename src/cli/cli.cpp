@@ -6,6 +6,9 @@
 #include <iostream>
 #include <sstream>
 
+// Generated version header (from ${CMAKE_BINARY_DIR}/include)
+#include <sivert/version.hpp>
+
 // Lexer
 #include "../lexer/lexer.hpp"
 #include "../lexer/token.hpp"
@@ -437,7 +440,8 @@ void CLI::print_help() const {
 }
 
 void CLI::print_version() const {
-  std::cout << "Sivert Compiler v0.1.0 Copyright (c) 2025 Luiz Henrique Amaral Soares\n";
+  std::cout << "Sivert Compiler "
+            << sivert::version::get_full_version_string() << "\n";
   std::cout << "LLVM version: " << LLVM_VERSION_STRING << "\n";
   std::cout << "Build date: " << __DATE__ << " " << __TIME__ << "\n";
 }

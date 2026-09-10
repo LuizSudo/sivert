@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -32,6 +33,43 @@
 
 using namespace sivert;
 
+namespace {
+// Upper bound on diagnostics printed per phase so a broken input does not
+// flood the terminal. The remaining diagnostics are summarized instead.
+constexpr size_t kMaxReportedErrors = 20;
+
+utils::Diagnostic diag_from_violation(const memory::MemoryViolation& violation) {
+  utils::Diagnostic d(utils::DiagnosticSeverity::ERROR,
+                      memory::violation_kind_to_string(violation.kind) +
+                          ": " + violation.message,
+                      violation.position);
+  if (!violation.suggestion.empty()) {
+    d.suggestion = violation.suggestion;
+  }
+  d.related_positions = violation.related_positions;
+  return d;
+}
+
+void report_errors_capped(const cli::CompilerOptions& options,
+                          const std::string& source,
+                          const std::vector<utils::Diagnostic>& diags,
+                          const std::string& stage) {
+  const size_t total = diags.size();
+  const size_t shown = std::min(total, kMaxReportedErrors);
+  for (size_t i = 0; i < shown; ++i) {
+    std::cerr << diags[i].format_with_context(source, options.input_files[0],
+                                              options.color_output)
+              << "\n";
+  }
+  if (total > shown) {
+    std::cerr << (options.color_output ? "\033[1;31merror:\033[0m " : "error: ")
+              << "and " << (total - shown) << " more " << stage
+              << " errors suppressed (limit " << kMaxReportedErrors
+              << ", total " << total << ")\n";
+  }
+}
+}  // namespace
+
 static std::string shell_quote(const std::string& value) {
   std::string out;
   out.reserve(value.size() + 2);
@@ -46,6 +84,8 @@ static std::string shell_quote(const std::string& value) {
   return out;
 }
 
+static std::string g_self_dir;
+
 static std::optional<std::string> find_existing_path(
     const std::vector<std::string>& candidates) {
   for (const auto& p : candidates) {
@@ -57,70 +97,102 @@ static std::optional<std::string> find_existing_path(
   return std::nullopt;
 }
 
-static std::optional<std::string> find_sivert_runtime_archive_near_cwd() {
-  std::error_code ec;
-  std::filesystem::path p = std::filesystem::current_path(ec);
-  if (ec) {
-    return std::nullopt;
+enum class RuntimeArchiveKind { RUNTIME, CORE };
+
+static std::optional<std::string> find_runtime_archive(
+    RuntimeArchiveKind kind) {
+  const char* runtime_env = kind == RuntimeArchiveKind::RUNTIME
+                                ? "SIVERT_RUNTIME_LIB"
+                                : "SIVERT_CORE_LIB";
+  const std::string lib_name = kind == RuntimeArchiveKind::RUNTIME
+                                   ? "sivert_runtime.lib"
+                                   : "sivert_core.lib";
+  const std::string lib_name_a = kind == RuntimeArchiveKind::RUNTIME
+                                     ? "libsivert_runtime.a"
+                                     : "libsivert_core.a";
+
+  // 1) Explicit environment override.
+  if (const char* env = std::getenv(runtime_env)) {
+    if (env && *env) {
+      std::error_code ec;
+      if (std::filesystem::exists(env, ec) && !ec) {
+        return std::string(env);
+      }
+    }
   }
 
-  for (int i = 0; i < 8; ++i) {
+  auto candidate_paths = [&](const std::filesystem::path& base) {
+    std::vector<std::string> out;
+    auto add = [&](const std::filesystem::path& p) {
 #if defined(_WIN32)
-    {
-      std::filesystem::path candidate = p / "sivert_runtime.lib";
-      if (std::filesystem::exists(candidate, ec) && !ec) {
-        return candidate.string();
-      }
-    }
+      out.push_back((p / lib_name).string());
 #endif
-    {
-      std::filesystem::path candidate = p / "libsivert_runtime.a";
-      if (std::filesystem::exists(candidate, ec) && !ec) {
-        return candidate.string();
+      out.push_back((p / lib_name_a).string());
+    };
+    add(base);
+    for (const auto& sub : {"build", "build/lib", "build/runtime", "lib",
+                            "runtime"}) {
+      add(base / sub);
+    }
+    // Multi-config generators (Visual Studio, Xcode) place archives under a
+    // per-configuration subdirectory (build/Release, lib/Debug, ...).
+    for (const auto& sub : {"build", "build/lib", "build/runtime", "lib",
+                            "runtime"}) {
+      for (const auto& config :
+           {"Release", "Debug", "RelWithDebInfo", "MinSizeRel"}) {
+        add(base / sub / config);
+        add(base / config / sub);
+        add(base / config);
       }
     }
+    // Installed layouts: $prefix/bin/compiler + $prefix/lib/libruntime.
+    // Only consulted when base has a parent directory (i.e. named layouts).
+    auto parent = base.parent_path();
+    if (!parent.empty() && parent != base) {
+      add(parent / "lib");
+      add(parent / "lib64");
+    }
+    return out;
+  };
 
+  // 2) Next to the compiler executable.
+  if (!g_self_dir.empty()) {
+    if (auto found = find_existing_path(candidate_paths(g_self_dir))) {
+      return found;
+    }
+  }
+
+  // 3) Working directory (and a few conventional subdirectories).
+  std::error_code ec;
+  std::filesystem::path cwd = std::filesystem::current_path(ec);
+  if (!ec) {
+    if (auto found = find_existing_path(candidate_paths(cwd))) {
+      return found;
+    }
+  }
+
+  // 4) Working directory ancestors (up to 8 levels) for repo-root layouts.
+  std::filesystem::path p = cwd;
+  for (int i = 0; i < 8; ++i) {
     auto parent = p.parent_path();
     if (parent == p || parent.empty()) {
       break;
     }
     p = parent;
+    if (auto found = find_existing_path(candidate_paths(p))) {
+      return found;
+    }
   }
 
   return std::nullopt;
 }
 
+static std::optional<std::string> find_sivert_runtime_archive_near_cwd() {
+  return find_runtime_archive(RuntimeArchiveKind::RUNTIME);
+}
+
 static std::optional<std::string> find_sivert_core_archive_near_cwd() {
-  std::error_code ec;
-  std::filesystem::path p = std::filesystem::current_path(ec);
-  if (ec) {
-    return std::nullopt;
-  }
-
-  for (int i = 0; i < 8; ++i) {
-#if defined(_WIN32)
-    {
-      std::filesystem::path candidate = p / "sivert_core.lib";
-      if (std::filesystem::exists(candidate, ec) && !ec) {
-        return candidate.string();
-      }
-    }
-#endif
-    {
-      std::filesystem::path candidate = p / "libsivert_core.a";
-      if (std::filesystem::exists(candidate, ec) && !ec) {
-        return candidate.string();
-      }
-    }
-
-    auto parent = p.parent_path();
-    if (parent == p || parent.empty()) {
-      break;
-    }
-    p = parent;
-  }
-
-  return std::nullopt;
+  return find_runtime_archive(RuntimeArchiveKind::CORE);
 }
 
 static std::optional<std::string> find_file_recursive(
@@ -151,9 +223,288 @@ static std::optional<std::string> find_file_recursive(
   return std::nullopt;
 }
 
+// Runs a command and returns its trimmed stdout. Used to discover toolchain
+// paths (vswhere, xcrun) without requiring a POSIX shell.
+static std::string run_capture(const std::string& command) {
+  std::string out;
+  FILE* pipe =
+#if defined(_WIN32)
+      _popen(command.c_str(), "r");
+#else
+      popen(command.c_str(), "r");
+#endif
+  if (!pipe) {
+    return out;
+  }
+  char buf[256];
+  size_t n = 0;
+  while ((n = std::fread(buf, 1, sizeof(buf) - 1, pipe)) > 0) {
+    buf[n] = '\0';
+    out += buf;
+  }
+#if defined(_WIN32)
+  _pclose(pipe);
+#else
+  pclose(pipe);
+#endif
+  while (!out.empty() && (out.back() == '\n' || out.back() == '\r' ||
+                          out.back() == ' ' || out.back() == '\t')) {
+    out.pop_back();
+  }
+  return out;
+}
+
+#if defined(_WIN32)
+
+// --- Windows toolchain discovery (no vcvars/Developer Prompt required) ---
+
+static std::string windows_arch_suffix() {
+#if defined(_M_ARM64) || defined(__aarch64__)
+  return "arm64";
+#elif defined(_M_IX86) || defined(__i386__)
+  return "x86";
+#else
+  return "x64";
+#endif
+}
+
+static bool find_exe_on_path(const std::string& name, std::string* out) {
+  const char* path = std::getenv("PATH");
+  if (!path || !*path) {
+    return false;
+  }
+  std::stringstream ss(path);
+  std::string dir;
+  while (std::getline(ss, dir, ';')) {
+    if (dir.empty()) {
+      continue;
+    }
+    std::error_code ec;
+    std::filesystem::path cand = std::filesystem::path(dir) / (name + ".exe");
+    if (std::filesystem::exists(cand, ec) && !ec) {
+      *out = cand.string();
+      return true;
+    }
+  }
+  return false;
+}
+
+static std::string newest_subdirectory(const std::filesystem::path& root) {
+  std::error_code ec;
+  std::string best;
+  std::filesystem::directory_iterator it(root, ec);
+  const std::filesystem::directory_iterator end;
+  for (; !ec && it != end; ++it) {
+    if (!it->is_directory(ec)) {
+      continue;
+    }
+    const std::string name = it->path().filename().string();
+    if (best.empty() || name > best) {
+      best = name;
+    }
+  }
+  return best;
+}
+
+// Directory holding the MSVC CRT/import libraries:
+//   <VS>/VC/Tools/MSVC/<version>/lib/<arch>
+// Located via VCToolsInstallDir (vcvars), VSINSTALLDIR, or vswhere.
+static std::string windows_msvc_lib_dir() {
+  if (const char* env = std::getenv("VCToolsInstallDir"); env && *env) {
+    return (std::filesystem::path(env) / "lib" / windows_arch_suffix())
+        .string();
+  }
+
+  std::string vs_root;
+  if (const char* vs = std::getenv("VSINSTALLDIR"); vs && *vs) {
+    vs_root = vs;
+  } else {
+    vs_root = run_capture(
+        "\"C:\\Program Files (x86)\\Microsoft Visual Studio\\Installer\\"
+        "vswhere.exe\" -latest -products * -requires "
+        "Microsoft.VisualStudio.Component.VC.Tools.x86.x64 "
+        "-property installationPath");
+  }
+
+  if (vs_root.empty()) {
+    return {};
+  }
+  std::filesystem::path msvc =
+      std::filesystem::path(vs_root) / "VC" / "Tools" / "MSVC";
+  const std::string version = newest_subdirectory(msvc);
+  if (version.empty()) {
+    return {};
+  }
+  return (msvc / version / "lib" / windows_arch_suffix()).string();
+}
+
+static std::string windows_sdk_root() {
+  if (const char* env = std::getenv("WindowsSdkDir"); env && *env) {
+    return std::string(env);
+  }
+  for (const std::filesystem::path& root :
+       {std::filesystem::path("C:\\Program Files (x86)\\Windows Kits\\10"),
+        std::filesystem::path("C:\\Program Files\\Windows Kits\\10")}) {
+    std::error_code ec;
+    if (std::filesystem::exists(root, ec)) {
+      return root.string();
+    }
+  }
+  return {};
+}
+
+// Returns the WinSDK um/ucrt lib directories for the given architecture.
+static bool windows_sdk_lib_dirs(const std::string& arch, std::string* um,
+                                 std::string* ucrt) {
+  const std::string sdk = windows_sdk_root();
+  if (sdk.empty()) {
+    return false;
+  }
+  std::string version;
+  if (const char* env_ver = std::getenv("WindowsSDKVersion"); env_ver && *env_ver) {
+    version = env_ver;
+    while (!version.empty() && (version.back() == '\\' || version.back() == '/')) {
+      version.pop_back();
+    }
+  } else {
+    version = newest_subdirectory(std::filesystem::path(sdk) / "Lib");
+  }
+  if (version.empty()) {
+    return false;
+  }
+  um->assign((std::filesystem::path(sdk) / "Lib" / version / "um" / arch).string());
+  ucrt->assign(
+      (std::filesystem::path(sdk) / "Lib" / version / "ucrt" / arch).string());
+  return true;
+}
+
+// Assembled COFF linker arguments shared between the embedded lld::coff path
+// and the external lld-link tool path, ensuring both link the Sivert runtime
+// archives and the CRT/import libraries.
+static bool windows_link_args(const cli::CompilerOptions& options,
+                              const std::string& object_file,
+                              const std::string& output_file,
+                              std::vector<std::string>& args) {
+  args.push_back("/OUT:" + output_file);
+  args.push_back("/SUBSYSTEM:CONSOLE");
+  args.push_back(object_file);
+
+  if (auto rt = find_sivert_runtime_archive_near_cwd()) {
+    args.push_back(*rt);
+  } else if (auto core = find_sivert_core_archive_near_cwd()) {
+    args.push_back(*core);
+  }
+
+  const std::string vc_lib = windows_msvc_lib_dir();
+  if (!vc_lib.empty()) {
+    args.push_back("/LIBPATH:" + vc_lib);
+  }
+
+  const std::string arch = windows_arch_suffix();
+  std::string um_path, ucrt_path;
+  if (windows_sdk_lib_dirs(arch, &um_path, &ucrt_path)) {
+    args.push_back("/LIBPATH:" + um_path);
+    args.push_back("/LIBPATH:" + ucrt_path);
+  }
+
+  for (const auto& lib_path : options.library_paths) {
+    args.push_back("/LIBPATH:" + lib_path);
+  }
+  for (const auto& lib : options.libraries) {
+    if (lib.size() >= 4 && lib.substr(lib.size() - 4) == ".lib") {
+      args.push_back(lib);
+    } else {
+      args.push_back(lib + ".lib");
+    }
+  }
+  for (const auto& arg : options.link_args) {
+    args.push_back(arg);
+  }
+
+  const bool user_specified_msvcrt = std::any_of(
+      options.libraries.begin(), options.libraries.end(),
+      [](const std::string& s) {
+        std::string lower;
+        lower.reserve(s.size());
+        for (char c : s) {
+          lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        }
+        return lower.find("msvcrt") != std::string::npos ||
+               lower.find("ucrt") != std::string::npos ||
+               lower.find("vcruntime") != std::string::npos;
+      });
+  if (!user_specified_msvcrt) {
+    args.push_back("kernel32.lib");
+    args.push_back("user32.lib");
+    args.push_back("advapi32.lib");
+    args.push_back("ws2_32.lib");
+    args.push_back("msvcrt.lib");
+    args.push_back("vcruntime.lib");
+    args.push_back("ucrt.lib");
+  }
+  return true;
+}
+
+static std::string win_cmd_quote(const std::string& value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  out.push_back('"');
+  for (char c : value) {
+    if (c == '"') {
+      out.push_back('"');
+    }
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+// Windows external linking via the lld-link tool that ships with the official
+// LLVM binary package. Falls back to discovering the MSVC/SDK import
+// libraries so programs link without requiring a Developer Command Prompt.
+static bool link_executable_win_external(const cli::CompilerOptions& options,
+                                         const std::string& object_file,
+                                         const std::string& output_file) {
+  std::string linker;
+  const char* env_tool = std::getenv("SIVERT_LLD_TOOL");
+  std::string lld_from_path;
+  if (env_tool && *env_tool) {
+    linker = env_tool;
+  } else if (find_exe_on_path("lld-link", &lld_from_path)) {
+    linker = lld_from_path;
+  } else {
+    utils::Logger::error(
+        "Cannot link: 'lld-link' was not found in PATH. Install the official "
+        "LLVM binary package (it ships lld-link.exe) or set SIVERT_LLD_TOOL "
+        "to its full path.");
+    return false;
+  }
+
+  std::vector<std::string> args;
+  if (!windows_link_args(options, object_file, output_file, args)) {
+    utils::Logger::error("Failed to assemble Windows link arguments");
+    return false;
+  }
+
+  std::ostringstream cmd;
+  cmd << win_cmd_quote(linker);
+  for (const auto& a : args) {
+    cmd << " " << win_cmd_quote(a);
+  }
+  int rc = std::system(cmd.str().c_str());
+  return rc == 0;
+}
+
+#endif  // _WIN32
+
 static bool link_executable_external(const cli::CompilerOptions& options,
                                      const std::string& object_file,
                                      const std::string& output_file) {
+#if defined(_WIN32)
+  return link_executable_win_external(options, object_file, output_file);
+#else
+  // POSIX driver (c++ / clang). On Apple, `c++` is clang, which resolves the
+  // SDK and code-signs the produced binary automatically.
   const char* env_cxx = std::getenv("CXX");
   std::string linker = (env_cxx && *env_cxx) ? std::string(env_cxx) : "c++";
 
@@ -199,6 +550,7 @@ static bool link_executable_external(const cli::CompilerOptions& options,
 
   int rc = std::system(cmd.str().c_str());
   return rc == 0;
+#endif
 }
 
 #if defined(SIVERT_HAS_LLD)
@@ -264,12 +616,9 @@ static bool link_executable_lld_elf(const cli::CompilerOptions& options,
 
   std::vector<std::string> str_args;
   str_args.reserve(96);
-  std::vector<const char*> args;
-  args.reserve(96);
 
   auto push = [&](std::string s) {
     str_args.push_back(std::move(s));
-    args.push_back(str_args.back().c_str());
   };
 
   const bool user_specified_llvm = std::any_of(
@@ -345,6 +694,12 @@ static bool link_executable_lld_elf(const cli::CompilerOptions& options,
   }
   push(*crtn);
 
+  std::vector<const char*> args;
+  args.reserve(str_args.size());
+  for (const auto& s : str_args) {
+    args.push_back(s.c_str());
+  }
+
   bool ok = lld::elf::link(args, llvm::outs(), llvm::errs(), false, false);
   return ok;
 #endif
@@ -353,154 +708,48 @@ static bool link_executable_lld_elf(const cli::CompilerOptions& options,
 static bool link_executable_lld_coff(const cli::CompilerOptions& options,
                                     const std::string& object_file,
                                     const std::string& output_file) {
-  auto arch_suffix = [&]() -> std::string {
-    std::string triple_str = options.target_triple.empty()
-                                 ? llvm::sys::getDefaultTargetTriple()
-                                 : options.target_triple;
-    llvm::Triple triple(triple_str);
-    switch (triple.getArch()) {
-      case llvm::Triple::x86_64:
-        return "x64";
-      case llvm::Triple::aarch64:
-        return "arm64";
-      case llvm::Triple::x86:
-        return "x86";
-      default:
-        return "x64";
-    }
-  }();
-
-  auto best_windows_sdk_version = [&](const std::string& sdk_dir) -> std::optional<std::string> {
-    const char* env_ver = std::getenv("WindowsSDKVersion");
-    if (env_ver && *env_ver) {
-      std::string v(env_ver);
-      while (!v.empty() && (v.back() == '\\' || v.back() == '/')) {
-        v.pop_back();
-      }
-      if (!v.empty()) {
-        return v;
-      }
-    }
-
-    std::error_code ec;
-    std::filesystem::path base = std::filesystem::path(sdk_dir) / "Lib";
-    if (!std::filesystem::exists(base, ec)) {
-      return std::nullopt;
-    }
-
-    std::optional<std::string> best;
-    for (auto it = std::filesystem::directory_iterator(base, ec);
-         !ec && it != std::filesystem::directory_iterator(); ++it) {
-      if (!it->is_directory(ec)) {
-        continue;
-      }
-      std::string name = it->path().filename().string();
-      if (!best || name > *best) {
-        best = name;
-      }
-    }
-    return best;
-  };
-
+#if defined(_WIN32)
   std::vector<std::string> str_args;
-  str_args.reserve(64);
+  if (!windows_link_args(options, object_file, output_file, str_args)) {
+    return false;
+  }
+  str_args.insert(str_args.begin(), "lld-link");
   std::vector<const char*> args;
-  args.reserve(64);
-
-  auto push = [&](std::string s) {
-    str_args.push_back(std::move(s));
-    args.push_back(str_args.back().c_str());
-  };
-
-  push("lld-link");
-  push("/OUT:" + output_file);
-  push("/SUBSYSTEM:CONSOLE");
-  push(object_file);
-
-  if (auto core = find_sivert_core_archive_near_cwd()) {
-    push(*core);
+  args.reserve(str_args.size());
+  for (const auto& s : str_args) {
+    args.push_back(s.c_str());
   }
-
-  const char* env_vc_tools = std::getenv("VCToolsInstallDir");
-  if (env_vc_tools && *env_vc_tools) {
-    std::filesystem::path vc_lib =
-        std::filesystem::path(env_vc_tools) / "lib" / arch_suffix;
-    push("/LIBPATH:" + vc_lib.string());
-  }
-
-  const char* env_windows_sdk = std::getenv("WindowsSdkDir");
-  if (env_windows_sdk && *env_windows_sdk) {
-    auto ver = best_windows_sdk_version(env_windows_sdk);
-    if (ver) {
-      std::filesystem::path um = std::filesystem::path(env_windows_sdk) / "Lib" /
-                               *ver / "um" / arch_suffix;
-      std::filesystem::path ucrt = std::filesystem::path(env_windows_sdk) / "Lib" /
-                                 *ver / "ucrt" / arch_suffix;
-      push("/LIBPATH:" + um.string());
-      push("/LIBPATH:" + ucrt.string());
-    }
-  }
-
-  for (const auto& lib_path : options.library_paths) {
-    push("/LIBPATH:" + lib_path);
-  }
-  for (const auto& lib : options.libraries) {
-    if (lib.size() >= 4 && lib.substr(lib.size() - 4) == ".lib") {
-      push(lib);
-    } else {
-      push(lib + ".lib");
-    }
-  }
-  for (const auto& arg : options.link_args) {
-    push(arg);
-  }
-
-  const bool user_specified_msvcrt = std::any_of(
-      options.libraries.begin(), options.libraries.end(), [](const std::string& s) {
-        std::string lower;
-        lower.reserve(s.size());
-        for (char c : s) {
-          lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        }
-        return lower.find("msvcrt") != std::string::npos ||
-               lower.find("ucrt") != std::string::npos ||
-               lower.find("vcruntime") != std::string::npos;
-      });
-
-  if (!user_specified_msvcrt) {
-    push("kernel32.lib");
-    push("user32.lib");
-    push("advapi32.lib");
-    push("ws2_32.lib");
-    push("msvcrt.lib");
-    push("vcruntime.lib");
-    push("ucrt.lib");
-  }
-
-  bool ok = lld::coff::link(args, llvm::outs(), llvm::errs(), false, false);
-  return ok;
+  return lld::coff::link(args, llvm::outs(), llvm::errs(), false, false);
+#else
+  (void)options;
+  (void)object_file;
+  (void)output_file;
+  return false;
+#endif
 }
 
 static bool link_executable_lld_macho(const cli::CompilerOptions& options,
                                      const llvm::Triple& triple,
                                      const std::string& object_file,
                                      const std::string& output_file) {
-  const char* env_sdk = std::getenv("SDKROOT");
-  std::string sdkroot = (env_sdk && *env_sdk) ? std::string(env_sdk) : std::string();
+  std::string sdkroot;
+  if (const char* env_sdk = std::getenv("SDKROOT"); env_sdk && *env_sdk) {
+    sdkroot = env_sdk;
+  } else {
+    sdkroot = run_capture("xcrun --show-sdk-path");
+  }
   if (sdkroot.empty()) {
     utils::Logger::error(
-        "LLD link (Mach-O): SDKROOT not set. Install Xcode/Command Line Tools and export SDKROOT.");
+        "LLD link (Mach-O): could not determine the macOS SDK. Install "
+        "Xcode Command Line Tools (xcode-select --install) or export SDKROOT.");
     return false;
   }
 
   std::vector<std::string> str_args;
   str_args.reserve(96);
-  std::vector<const char*> args;
-  args.reserve(96);
 
   auto push = [&](std::string s) {
     str_args.push_back(std::move(s));
-    args.push_back(str_args.back().c_str());
   };
 
   push("ld64.lld");
@@ -531,8 +780,28 @@ static bool link_executable_lld_macho(const cli::CompilerOptions& options,
 
   push("-lSystem");
 
-  bool ok = lld::macho::link(args, llvm::outs(), llvm::errs(), false, false);
-  return ok;
+  std::vector<const char*> args;
+  args.reserve(str_args.size());
+  for (const auto& s : str_args) {
+    args.push_back(s.c_str());
+  }
+
+  if (!lld::macho::link(args, llvm::outs(), llvm::errs(), false, false)) {
+    return false;
+  }
+
+  // ld64.lld never signs the output; arm64 binaries must be ad-hoc signed to
+  // be executable.
+  if (triple.getArch() == llvm::Triple::aarch64) {
+    std::string sign_cmd = "codesign -s - " + shell_quote(output_file);
+    if (std::system(sign_cmd.c_str()) != 0) {
+      utils::Logger::error(
+          "LLD link (Mach-O): codesign failed for the arm64 output. Install "
+          "Xcode Command Line Tools.");
+      return false;
+    }
+  }
+  return true;
 }
 
 static bool link_executable_lld(const cli::CompilerOptions& options,
@@ -616,14 +885,22 @@ int compile_file(const cli::CompilerOptions& options) {
       return 1;
     }
 
-    Lexer lexer(input, options.input_files[0]);
+    std::stringstream buffer;
+    buffer << input.rdbuf();
+    input.close();
+    const std::string source_code = buffer.str();
+
+    Lexer lexer(source_code, options.input_files[0]);
     auto tokens = lexer.tokenize();
 
     if (lexer.has_errors()) {
       utils::Logger::error("Lexical analysis failed");
+      std::vector<utils::Diagnostic> diags;
       for (const auto& error : lexer.get_errors()) {
-        utils::Diagnostics::report_error(error.format_error());
+        diags.emplace_back(utils::DiagnosticSeverity::ERROR, error.what(),
+                           error.position);
       }
+      report_errors_capped(options, source_code, diags, "lexical");
       return 1;
     }
 
@@ -651,9 +928,12 @@ int compile_file(const cli::CompilerOptions& options) {
 
     if (parser.has_errors()) {
       utils::Logger::error("Syntax analysis failed");
+      std::vector<utils::Diagnostic> diags;
       for (const auto& error : parser.get_errors()) {
-        utils::Diagnostics::report_error(error.format_error());
+        diags.emplace_back(utils::DiagnosticSeverity::ERROR, error.what(),
+                           error.position);
       }
+      report_errors_capped(options, source_code, diags, "syntax");
       return 1;
     }
 
@@ -677,15 +957,35 @@ int compile_file(const cli::CompilerOptions& options) {
 
     if (semantic.has_errors()) {
       utils::Logger::error("Semantic analysis failed");
-      std::cout << semantic.get_error_report() << std::endl;
+      std::vector<utils::Diagnostic> diags;
+      for (const auto& error : semantic.get_errors()) {
+        utils::Diagnostic d(utils::DiagnosticSeverity::ERROR, error.what(),
+                            error.position);
+        d.code = error.code;
+        if (!error.suggestion.empty()) {
+          d.suggestion = error.suggestion;
+        }
+        diags.push_back(d);
+      }
+      report_errors_capped(options, source_code, diags, "semantic");
       return 1;
     }
 
     if (semantic.has_warnings() && !options.no_warnings) {
       utils::Logger::warning("Semantic warnings:");
+      std::vector<utils::Diagnostic> diags;
       for (const auto& warning : semantic.get_warnings()) {
-        utils::Diagnostics::report_warning(warning.what());
+        utils::Diagnostic d(utils::DiagnosticSeverity::WARNING, warning.what(),
+                            warning.position);
+        if (!warning.code.empty()) {
+          d.code = warning.code;
+        }
+        if (!warning.suggestion.empty()) {
+          d.suggestion = warning.suggestion;
+        }
+        diags.push_back(d);
       }
+      report_errors_capped(options, source_code, diags, "warning");
 
       if (options.warnings_as_errors) {
         utils::Logger::error("Treating warnings as errors");
@@ -718,9 +1018,11 @@ int compile_file(const cli::CompilerOptions& options) {
 
         if (ownership.has_violations()) {
           utils::Logger::error("Ownership violations detected:");
+          std::vector<utils::Diagnostic> diags;
           for (const auto& violation : ownership.get_violations()) {
-            utils::Diagnostics::report_error(violation.format());
+            diags.push_back(diag_from_violation(violation));
           }
+          report_errors_capped(options, source_code, diags, "ownership");
           if (options.strict_memory_safety) {
             return 1;
           }
@@ -732,9 +1034,11 @@ int compile_file(const cli::CompilerOptions& options) {
 
         if (lifetime.has_violations()) {
           utils::Logger::error("Lifetime violations detected:");
+          std::vector<utils::Diagnostic> diags;
           for (const auto& violation : lifetime.get_violations()) {
-            utils::Diagnostics::report_error(violation.format());
+            diags.push_back(diag_from_violation(violation));
           }
+          report_errors_capped(options, source_code, diags, "lifetime");
           if (options.strict_memory_safety) {
             return 1;
           }
@@ -747,9 +1051,11 @@ int compile_file(const cli::CompilerOptions& options) {
 
         if (borrow_checker.has_violations()) {
           utils::Logger::error("Borrow checking violations:");
+          std::vector<utils::Diagnostic> diags;
           for (const auto& violation : borrow_checker.get_violations()) {
-            utils::Diagnostics::report_error(violation.format());
+            diags.push_back(diag_from_violation(violation));
           }
+          report_errors_capped(options, source_code, diags, "borrow");
           if (options.strict_memory_safety) {
             return 1;
           }
@@ -812,8 +1118,12 @@ int compile_file(const cli::CompilerOptions& options) {
         utils::Logger::error("Module verification failed");
         return 1;
       }
+      const unsigned opt_as_unsigned =
+          static_cast<unsigned>(options.optimization_level);
+      const unsigned jit_opt_level = opt_as_unsigned <= 3 ? opt_as_unsigned : 2u;
       bool ok = codegen::JITCompiler::execute_entry(codegen.get_llvm_module(),
-                                                   options.jit_entry_point);
+                                                    options.jit_entry_point,
+                                                    jit_opt_level);
       return ok ? 0 : 1;
     }
 
@@ -905,6 +1215,17 @@ int compile_file(const cli::CompilerOptions& options) {
  * Main entry point
  */
 int main(int argc, char** argv) {
+  // Remember the compiler binary directory for runtime library discovery.
+  if (argc > 0 && argv[0] && *argv[0]) {
+    std::filesystem::path self(argv[0]);
+    std::error_code ec;
+    self = std::filesystem::absolute(self, ec);
+    if (!ec) {
+      self = self.lexically_normal().parent_path();
+    }
+    g_self_dir = self.string();
+  }
+
   // Initialize logger
   utils::Logger::initialize();
 

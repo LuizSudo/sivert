@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(Sivert 
-    VERSION 0.1.0
+    VERSION 1.0.0
     DESCRIPTION "A modern systems programming language with memory safety"
     HOMEPAGE_URL "https://github.com/LuizSudo/sivert"
     LANGUAGES C CXX
@@ -83,8 +83,7 @@ option(SIVERT_ENABLE_INTERPROCEDURAL_OPTIMIZATION "Enable IPO/LTO" OFF)
 # DEPENDENCIES
 # =============================================================================
 
-# Prepend /tmp to module path so our stub finders for ZLIB/zstd are found first
-list(PREPEND CMAKE_MODULE_PATH "/tmp")
+# Our finder modules (FindOrBuildLLVM, etc.) live in cmake/
 
 # Find system LLVM 21
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
@@ -252,6 +251,7 @@ endif()
 include_directories(
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/include
+    ${CMAKE_BINARY_DIR}/include
 )
 
 # Configure version header
@@ -260,6 +260,30 @@ configure_file(
     "${CMAKE_BINARY_DIR}/include/sivert/version.hpp"
     @ONLY
 )
+
+# =============================================================================
+# RELOCATABLE BINARIES
+# =============================================================================
+
+option(SIVERT_STATIC_LIBSTDCXX
+    "Statically link the C++ standard library so binaries run on any machine" ON)
+
+# Statically link libstdc++/libgcc (Linux/BSD; Clang/GCC). Not applicable on
+# Windows (MSVC is a static-ish runtime) or Apple (uses libc++).
+if(SIVERT_STATIC_LIBSTDCXX AND NOT MSVC AND NOT APPLE)
+    add_link_options(-static-libstdc++)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_link_options(-static-libgcc)
+    endif()
+endif()
+
+# RPATH strategy for installed binaries: look for shared dependencies next to
+# the executable itself ($ORIGIN) or in the sibling library directory
+# ($ORIGIN/../lib). Skipped on Apple (codesign) and Windows (no RPATH).
+if(UNIX AND NOT APPLE)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN" "$ORIGIN/../lib")
+    set(CMAKE_INSTALL_RPATH_USE_LINK_PATH TRUE)
+endif()
 
 # =============================================================================
 # COMPILER FLAGS
@@ -466,6 +490,12 @@ add_executable(sivert
 
 target_link_libraries(sivert PRIVATE sivert_core ${llvm_libs})
 
+# Export all symbols in the main executable so the ORC JIT can resolve
+# sivert_* runtime helpers through DynamicLibrarySearchGenerator.
+if(NOT MSVC)
+    target_link_options(sivert PRIVATE -rdynamic)
+endif()
+
 if(SIVERT_HAS_LLD)
     target_compile_definitions(sivert PRIVATE SIVERT_HAS_LLD)
     target_link_libraries(sivert PRIVATE ${SIVERT_LLD_LIBS})
@@ -489,51 +519,10 @@ endif()
 #        install(TARGETS sivert-fmt DESTINATION bin)
 #     endif()
 
-# Add development tools
-if(SIVERT_BUILD_TOOLS)
-    # LSP Server
-    file(GLOB_RECURSE LSP_SOURCES "tools/sivlsp/*.cpp")
-    add_executable(sivlsp ${LSP_SOURCES})
-    target_link_libraries(sivlsp PRIVATE sivert_core nlohmann_json::nlohmann_json)
-    target_include_directories(sivlsp PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    
-    # Code Formatter
-    file(GLOB_RECURSE FORMATTER_SOURCES "tools/sivfmt/*.cpp")
-    add_executable(sivfmt ${FORMATTER_SOURCES})
-    target_link_libraries(sivfmt PRIVATE sivert_core nlohmann_json::nlohmann_json)
-    target_include_directories(sivfmt PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    
-    # Package Manager
-    file(GLOB_RECURSE PACKAGE_MANAGER_SOURCES "tools/sivpm/*.cpp")
-    add_executable(sivpm ${PACKAGE_MANAGER_SOURCES})
-    target_link_libraries(sivpm PRIVATE sivert_core nlohmann_json::nlohmann_json)
-    target_include_directories(sivpm PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    
-    # Debugger
-    file(GLOB_RECURSE DEBUGGER_SOURCES "tools/sivdb/*.cpp")
-    add_executable(sivdb ${DEBUGGER_SOURCES})
-    target_link_libraries(sivdb PRIVATE sivert_core nlohmann_json::nlohmann_json)
-    target_include_directories(sivdb PRIVATE ${CMAKE_SOURCE_DIR}/src)
-    
-    # Install all tools
-    install(TARGETS sivlsp sivfmt sivpm sivdb DESTINATION bin)
-    
-    # Create tool aliases
-    add_custom_target(tools ALL DEPENDS sivlsp sivfmt sivpm sivdb)
-    
-    # Tool-specific configurations
-    if(WIN32)
-        # Windows-specific configurations
-        set_target_properties(sivlsp sivfmt sivpm sivdb PROPERTIES
-            WIN32_EXECUTABLE TRUE
-        )
-    endif()
-endif()
+# Development tools (sivlsp, sivfmt, sivpm, sivdb) are declared in
+# tools/CMakeLists.txt and wired via add_subdirectory(tools) below.
 
-# Test configuration is handled by tests/CMakeLists.txt
-# (Duplicate configuration removed to avoid target redefinition)
-#     endif()
-# endif()
+# Test configuration lives in tests/CMakeLists.txt
 
 # Link-Time Optimization / Interprocedural Optimization
 if(SIVERT_ENABLE_LTO OR SIVERT_ENABLE_INTERPROCEDURAL_OPTIMIZATION)
@@ -548,10 +537,16 @@ if(SIVERT_ENABLE_LTO OR SIVERT_ENABLE_INTERPROCEDURAL_OPTIMIZATION)
     endif()
 endif()
 
-# Strip symbols in release builds
+# Strip symbols in release builds. Apple's strip has no --strip-unneeded flag;
+# use -x (strip local symbols) instead.
+set(SIVERT_STRIP_FLAG --strip-unneeded)
+if(APPLE)
+    set(SIVERT_STRIP_FLAG -x)
+endif()
+
 if(CMAKE_BUILD_TYPE STREQUAL "Release" AND NOT MSVC)
     add_custom_command(TARGET sivert POST_BUILD
-        COMMAND ${CMAKE_STRIP} --strip-unneeded $<TARGET_FILE:sivert>
+        COMMAND ${CMAKE_STRIP} ${SIVERT_STRIP_FLAG} $<TARGET_FILE:sivert>
         COMMENT "Stripping symbols from sivert executable"
     )
 endif()
