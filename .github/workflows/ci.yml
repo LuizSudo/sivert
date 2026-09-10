@@ -1,4 +1,4 @@
-name: CI
+﻿name: CI
 
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
         compiler: [gcc-11, clang-14]
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
       with:
         submodules: recursive
     
@@ -29,7 +29,7 @@ jobs:
     
     - name: Cache LLVM
       id: cache-llvm
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: build/external
         key: llvm-21-ubuntu-${{ matrix.compiler }}-${{ hashFiles('cmake/BuildLLVM.cmake') }}
@@ -73,13 +73,13 @@ jobs:
     runs-on: macos-12
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     
     - name: Install Dependencies
       run: brew install cmake ninja
     
     - name: Cache LLVM
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: build/external
         key: llvm-21-macos-${{ hashFiles('cmake/BuildLLVM.cmake') }}
@@ -101,10 +101,10 @@ jobs:
     runs-on: windows-2022
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     
     - name: Cache LLVM
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: build/external
         key: llvm-21-windows-${{ hashFiles('cmake/BuildLLVM.cmake') }}
@@ -122,25 +122,28 @@ jobs:
       working-directory: build
       run: ctest -C $env:BUILD_TYPE --output-on-failure
 
-  lint:
+lint:
     runs-on: ubuntu-22.04
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     
     - name: Install clang-tidy
       run: sudo apt-get update && sudo apt-get install -y clang-tidy-14
     
+    - name: Generate compile_commands.json
+      run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DSIVERT_BUILD_TESTS=OFF || true
+    
     - name: Run clang-tidy
       run: |
-        find src include -name '*.cpp' -o -name '*.hpp' | \
-        xargs clang-tidy-14 -p build || true
+        find src -name '*.cpp' | \
+        xargs clang-tidy-14 -p build --quiet
 
   format-check:
     runs-on: ubuntu-22.04
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     
     - name: Install clang-format
       run: sudo apt-get update && sudo apt-get install -y clang-format-14
@@ -155,13 +158,13 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v4
     
     - name: Install Dependencies
       run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
     
     - name: Cache LLVM
-      uses: actions/cache@v3
+      uses: actions/cache@v4
       with:
         path: build/external
         key: llvm-21-ubuntu-benchmarks
@@ -175,7 +178,7 @@ jobs:
       run: ./benchmarks/run_benchmarks.sh
     
     - name: Upload Results
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
         name: benchmark-results
         path: benchmarks/results/

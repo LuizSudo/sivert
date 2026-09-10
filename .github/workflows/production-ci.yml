@@ -1,395 +1,120 @@
 name: Production CI/CD
 
+# Release-gate workflow: builds with tools + tests, runs the full ctest suite,
+# packages artifacts, and (on version tags) drafts the GitHub release.
+# Uses only components that exist in this repository: the setup-sivert
+# composite action, LLVM 21, CMake directly (no presets file), and the
+# scripts/ packaging helpers.
+
 on:
   push:
     branches: [ main, develop ]
     tags: [ 'v*' ]
   pull_request:
     branches: [ main, develop ]
-  schedule:
-    - cron: '0 2 * * 0'  # Weekly build on Sunday at 2 AM
 
 env:
-  CARGO_TERM_COLOR: always
-  LLVM_VERSION: '14'
+  BUILD_TYPE: Release
+  LLVM_VERSION: '21'
 
 jobs:
-  # Code Quality Checks
   quality:
-    name: Code Quality
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-
-    - name: Setup Sivert Environment
-      uses: ./.github/actions/setup-sivert
-      with:
-        llvm-version: ${{ env.LLVM_VERSION }}
-
-    - name: Check Formatting
-      run: |
-        sivfmt --check src/
-        sivfmt --check tools/
-        sivfmt --check stdlib/
-
-    - name: Lint Code
-      run: |
-        sivfmt --check --style=strict src/
-        find src/ -name "*.hpp" -o -name "*.cpp" | xargs cppcheck --enable=all --error-exitcode=1
-
-    - name: Security Audit
-      run: |
-        # Static analysis for security issues
-        clang-static-analyzer src/
-        
-    - name: License Check
-      run: |
-        # Check all files have proper license headers
-        python3 scripts/check-license-headers.py
-
-  # Multi-platform Build and Test
-  build-test:
-    name: Build & Test
-    needs: quality
+    name: Build, Test & Package
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Linux builds
-          - os: ubuntu-20.04
-            target: x86_64-unknown-linux-gnu
-            rust-target: x86_64-unknown-linux-gnu
-            cmake-preset: linux-x64-release
-          - os: ubuntu-20.04
-            target: aarch64-unknown-linux-gnu
-            rust-target: aarch64-unknown-linux-gnu
-            cmake-preset: linux-arm64-release
-            cross-compile: true
-          
-          # Windows builds
-          - os: windows-2022
-            target: x86_64-pc-windows-msvc
-            rust-target: x86_64-pc-windows-msvc
-            cmake-preset: windows-x64-release
-          - os: windows-2022
-            target: aarch64-pc-windows-msvc
-            rust-target: aarch64-pc-windows-msvc
-            cmake-preset: windows-arm64-release
-            cross-compile: true
-          
-          # macOS builds
+          - os: ubuntu-22.04
+            name: linux-x86_64
+            generator: Ninja
           - os: macos-12
-            target: x86_64-apple-darwin
-            rust-target: x86_64-apple-darwin
-            cmake-preset: macos-x64-release
-          - os: macos-12
-            target: aarch64-apple-darwin
-            rust-target: aarch64-apple-darwin
-            cmake-preset: macos-arm64-release
-            cross-compile: true
+            name: macos-x86_64
+            generator: Ninja
+          - os: windows-2022
+            name: windows-x86_64
+            generator: Visual Studio 17 2022
 
     runs-on: ${{ matrix.os }}
-    
+
     steps:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
 
-    - name: Setup Build Environment
-      uses: ./.github/actions/setup-build-env
+    - name: Setup Environment
+      uses: ./.github/actions/setup-sivert
       with:
-        target: ${{ matrix.target }}
         llvm-version: ${{ env.LLVM_VERSION }}
-        cross-compile: ${{ matrix.cross-compile || false }}
 
-    - name: Cache Dependencies
-      uses: actions/cache@v3
-      with:
-        path: |
-          ~/.cargo/registry
-          ~/.cargo/git
-          build/vcpkg_installed
-          build/_deps
-        key: ${{ runner.os }}-${{ matrix.target }}-deps-${{ hashFiles('**/CMakeLists.txt', 'vcpkg.json') }}
-        restore-keys: |
-          ${{ runner.os }}-${{ matrix.target }}-deps-
-          ${{ runner.os }}-deps-
+    - name: Format Check
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        clang-format-14 --dry-run --Werror $(find src include tools tests -name '*.cpp' -o -name '*.hpp')
 
     - name: Configure CMake
+      shell: bash
       run: |
-        cmake --preset ${{ matrix.cmake-preset }} \
+        cmake -S . -B build \
+          -G "${{ matrix.generator }}" ${{ runner.os == 'Windows' && '-A x64' || '' }} \
+          -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
           -DSIVERT_BUILD_TESTS=ON \
-          -DSIVERT_BUILD_TOOLS=ON \
-          -DSIVERT_ENABLE_LTO=ON \
-          -DSIVERT_TARGET_TRIPLE=${{ matrix.target }}
+          -DSIVERT_BUILD_TOOLS=ON
 
     - name: Build
+      shell: bash
       run: |
-        cmake --build --preset ${{ matrix.cmake-preset }} --parallel
-        
-    - name: Run Unit Tests
-      if: ${{ !matrix.cross-compile }}
-      run: |
-        ctest --preset ${{ matrix.cmake-preset }} --output-on-failure --parallel
-        
-    - name: Run Integration Tests
-      if: ${{ !matrix.cross-compile }}
-      run: |
-        cd build
-        ./sivert_tests --gtest_filter="EndToEndCompilationTest.*" --gtest_output=xml:integration_results.xml
-        
-    - name: Performance Benchmarks
-      if: ${{ !matrix.cross-compile && matrix.os == 'ubuntu-20.04' }}
-      run: |
-        cd build
-        ./sivert_tests --gtest_filter="*Performance*" --gtest_output=xml:benchmark_results.xml
-        
-    - name: Memory Safety Tests
-      if: ${{ !matrix.cross-compile && matrix.os == 'ubuntu-20.04' }}
-      run: |
-        # Run with AddressSanitizer
-        cmake --preset linux-x64-asan
-        cmake --build --preset linux-x64-asan
-        ./build-asan/sivert_tests --gtest_filter="MemorySafetyTest.*"
-        
-        # Run with Valgrind
-        valgrind --tool=memcheck --leak-check=full --error-exitcode=1 \
-          ./build/sivert_tests --gtest_filter="MemorySafetyTest.*"
+        cmake --build build --config $BUILD_TYPE --parallel
 
-    - name: Package Artifacts
+    - name: Test
+      shell: bash
+      working-directory: build
       run: |
-        cmake --build --preset ${{ matrix.cmake-preset }} --target package
-        
+        ctest -C $BUILD_TYPE --output-on-failure --parallel
+
+    - name: Package
+      if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'push'
+      shell: bash
+      working-directory: build
+      run: |
+        cpack -C $BUILD_TYPE
+
     - name: Upload Artifacts
-      uses: actions/upload-artifact@v3
+      uses: actions/upload-artifact@v4
       with:
-        name: sivert-${{ matrix.target }}
+        name: sivert-${{ matrix.name }}
         path: |
-          build/packages/*
-          build/*_results.xml
+          build/*.tgz
+          build/*.tar.gz
+          build/*.zip
+          build/*.deb
+          build/*.rpm
+          build/_CPack_Packages/
         retention-days: 30
 
-  # Documentation Build
-  documentation:
-    name: Documentation
-    runs-on: ubuntu-latest
-    needs: quality
-    
-    steps:
-    - uses: actions/checkout@v4
-    
-    - name: Setup Documentation Tools
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y doxygen graphviz plantuml
-        pip3 install mkdocs mkdocs-material mkdocs-mermaid2-plugin
-        
-    - name: Build API Documentation
-      run: |
-        doxygen docs/Doxyfile
-        
-    - name: Build User Documentation
-      run: |
-        mkdocs build --config-file docs/mkdocs.yml
-        
-    - name: Upload Documentation
-      uses: actions/upload-pages-artifact@v2
-      with:
-        path: docs/site
-        
-  # Security Scanning
-  security:
-    name: Security Scan
-    runs-on: ubuntu-latest
-    needs: quality
-    
-    steps:
-    - uses: actions/checkout@v4
-    
-    - name: Run CodeQL Analysis
-      uses: github/codeql-action/init@v2
-      with:
-        languages: cpp
-        
-    - name: Setup Build for Analysis
-      uses: ./.github/actions/setup-sivert
-      
-    - name: Build for Analysis
-      run: |
-        cmake --preset linux-x64-debug -DSIVERT_BUILD_TESTS=OFF
-        cmake --build --preset linux-x64-debug --parallel
-        
-    - name: Perform CodeQL Analysis
-      uses: github/codeql-action/analyze@v2
-      
-    - name: SAST Scan
-      uses: securecodewarrior/github-action-add-sarif@v1
-      with:
-        sarif-file: 'codeql-results.sarif'
-
-  # Fuzzing Tests
-  fuzzing:
-    name: Fuzzing Tests
-    runs-on: ubuntu-latest
-    needs: build-test
-    if: github.event_name == 'schedule' || contains(github.event.head_commit.message, '[fuzz]')
-    
-    steps:
-    - uses: actions/checkout@v4
-    
-    - name: Setup Fuzzing Environment
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y clang libfuzzer-dev
-        
-    - name: Build Fuzz Targets
-      run: |
-        cmake --preset linux-x64-fuzz
-        cmake --build --preset linux-x64-fuzz --target fuzz-targets
-        
-    - name: Run Fuzzing
-      run: |
-        cd build-fuzz
-        timeout 300 ./fuzz-lexer corpus/lexer/ || true
-        timeout 300 ./fuzz-parser corpus/parser/ || true
-        timeout 300 ./fuzz-semantic corpus/semantic/ || true
-        
-    - name: Upload Fuzzing Results
-      uses: actions/upload-artifact@v3
-      with:
-        name: fuzzing-results
-        path: build-fuzz/crash-*
-
-  # Performance Regression Tests
-  performance:
-    name: Performance Tests
-    runs-on: ubuntu-latest
-    needs: build-test
-    if: github.ref == 'refs/heads/main'
-    
-    steps:
-    - uses: actions/checkout@v4
-      with:
-        fetch-depth: 0
-        
-    - name: Setup Performance Testing
-      uses: ./.github/actions/setup-sivert
-      
-    - name: Build Optimized
-      run: |
-        cmake --preset linux-x64-release -DSIVERT_ENABLE_LTO=ON
-        cmake --build --preset linux-x64-release --parallel
-        
-    - name: Run Performance Benchmarks
-      run: |
-        cd build
-        ./sivert_tests --gtest_filter="*Performance*" --benchmark_format=json > benchmark_results.json
-        
-    - name: Compare with Baseline
-      run: |
-        python3 scripts/compare-performance.py \
-          --current benchmark_results.json \
-          --baseline performance-baseline.json \
-          --threshold 0.05
-          
-    - name: Update Performance Baseline
-      if: success()
-      run: |
-        cp benchmark_results.json performance-baseline.json
-        git config --local user.email "action@github.com"
-        git config --local user.name "GitHub Action"
-        git add performance-baseline.json
-        git commit -m "Update performance baseline [skip ci]" || exit 0
-        git push
-
-  # Release Build
   release:
     name: Release
     runs-on: ubuntu-latest
-    needs: [build-test, documentation, security]
+    needs: quality
     if: startsWith(github.ref, 'refs/tags/v')
-    
+
+    permissions:
+      contents: write
+
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Download All Artifacts
-      uses: actions/download-artifact@v3
-      
-    - name: Create Release Package
-      run: |
-        python3 scripts/create-release-package.py \
-          --version ${GITHUB_REF#refs/tags/} \
-          --artifacts-dir . \
-          --output-dir release/
-          
-    - name: Generate Release Notes
-      run: |
-        python3 scripts/generate-release-notes.py \
-          --version ${GITHUB_REF#refs/tags/} \
-          --output release/RELEASE_NOTES.md
-          
-    - name: Create GitHub Release
-      uses: softprops/action-gh-release@v1
+      uses: actions/download-artifact@v4
       with:
-        files: release/*
-        body_path: release/RELEASE_NOTES.md
+        path: artifacts/
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        files: artifacts/**/*
         draft: false
-        prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') || contains(github.ref, 'rc') }}
+        prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
+        generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        
-    - name: Publish to Package Registries
-      run: |
-        # Publish to various package managers
-        python3 scripts/publish-packages.py \
-          --version ${GITHUB_REF#refs/tags/} \
-          --packages-dir release/
-      env:
-        CHOCOLATEY_API_KEY: ${{ secrets.CHOCOLATEY_API_KEY }}
-        HOMEBREW_GITHUB_TOKEN: ${{ secrets.HOMEBREW_GITHUB_TOKEN }}
-        APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
-
-  # Deployment
-  deploy:
-    name: Deploy Documentation
-    runs-on: ubuntu-latest
-    needs: [documentation, release]
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
-    
-    permissions:
-      pages: write
-      id-token: write
-      
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-      
-    steps:
-    - name: Deploy to GitHub Pages
-      id: deployment
-      uses: actions/deploy-pages@v2
-
-  # Notification
-  notify:
-    name: Notify
-    runs-on: ubuntu-latest
-    needs: [build-test, documentation, security, performance]
-    if: always()
-    
-    steps:
-    - name: Notify Discord
-      if: failure()
-      run: |
-        curl -H "Content-Type: application/json" \
-             -X POST \
-             -d '{"content":"🚨 Sivert CI/CD Pipeline Failed!\nBranch: ${{ github.ref }}\nCommit: ${{ github.sha }}\nWorkflow: ${{ github.workflow }}"}' \
-             ${{ secrets.DISCORD_WEBHOOK_URL }}
-             
-    - name: Notify Slack
-      if: success() && startsWith(github.ref, 'refs/tags/v')
-      run: |
-        curl -X POST -H 'Content-type: application/json' \
-             --data '{"text":"🎉 New Sivert Release: ${{ github.ref }} is now available!"}' \
-             ${{ secrets.SLACK_WEBHOOK_URL }}

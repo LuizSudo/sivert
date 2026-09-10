@@ -9,28 +9,10 @@ env:
   BUILD_TYPE: Release
 
 jobs:
-  create-release:
-    runs-on: ubuntu-latest
-    outputs:
-      upload_url: ${{ steps.create_release.outputs.upload_url }}
-    
-    steps:
-    - name: Create Release
-      id: create_release
-      uses: actions/create-release@v1
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ github.ref }}
-        release_name: Release ${{ github.ref }}
-        draft: false
-        prerelease: ${{ contains(github.ref, 'alpha') || contains(github.ref, 'beta') }}
-
   build-and-upload:
-    needs: create-release
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-12, windows-2022]
         include:
           - os: ubuntu-22.04
             name: linux-x86_64
@@ -41,40 +23,73 @@ jobs:
           - os: windows-2022
             name: windows-x86_64
             generator: Visual Studio 17 2022
-    
+
     runs-on: ${{ matrix.os }}
-    
+
     steps:
-    - uses: actions/checkout@v3
-    
-    - name: Install Dependencies (Linux)
-      if: runner.os == 'Linux'
-      run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
-    
-    - name: Install Dependencies (macOS)
-      if: runner.os == 'macOS'
-      run: brew install cmake ninja
-    
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Setup Environment
+      uses: ./.github/actions/setup-sivert
+      with:
+        llvm-version: '21'
+
     - name: Configure
+      shell: bash
       run: |
-        cmake -B build \
-          ${{ runner.os == 'Windows' && '-G "Visual Studio 17 2022" -A x64' || '-G Ninja' }} \
-          -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
-          -DSIVERT_BUILD_TESTS=OFF
-    
+        cmake -S . -B build \
+          -G "${{ matrix.generator }}" ${{ runner.os == 'Windows' && '-A x64' || '' }} \
+          -DCMAKE_BUILD_TYPE=$BUILD_TYPE \
+          -DSIVERT_BUILD_TESTS=OFF \
+          -DSIVERT_BUILD_TOOLS=ON
+
     - name: Build
-      run: cmake --build build --config ${{ env.BUILD_TYPE }} --parallel
-    
+      shell: bash
+      run: |
+        cmake --build build --config $BUILD_TYPE --parallel
+
     - name: Package
+      shell: bash
       working-directory: build
-      run: cpack -C ${{ env.BUILD_TYPE }}
-    
-    - name: Upload Release Asset
-      uses: actions/upload-release-asset@v1
+      run: |
+        cpack -C $BUILD_TYPE
+
+    - name: Upload Artifacts
+      uses: actions/upload-artifact@v4
+      with:
+        name: sivert-${{ matrix.name }}
+        path: |
+          build/*.tgz
+          build/*.tar.gz
+          build/*.zip
+          build/*.deb
+          build/*.rpm
+        retention-days: 30
+
+  create-release:
+    needs: build-and-upload
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Download All Artifacts
+      uses: actions/download-artifact@v4
+      with:
+        path: artifacts/
+
+    - name: Create GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: ${{ github.ref_name }}
+        name: Release ${{ github.ref_name }}
+        files: artifacts/**/*
+        draft: false
+        prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') }}
+        generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        upload_url: ${{ needs.create-release.outputs.upload_url }}
-        asset_path: ./build/sivert-*-${{ matrix.name }}.*
-        asset_name: sivert-${{ github.ref_name }}-${{ matrix.name }}.tar.gz
-        asset_content_type: application/gzip

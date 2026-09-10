@@ -4,7 +4,7 @@ inputs:
   llvm-version:
     description: 'LLVM version to install'
     required: false
-    default: '14'
+    default: '21'
   enable-tools:
     description: 'Enable development tools'
     required: false
