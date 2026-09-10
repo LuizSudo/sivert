@@ -123,7 +123,9 @@ struct CompilationStatistics {
 
 ### LSP Protocol Support
 
-The Sivert Language Server implements the Language Server Protocol v3.17.
+The Sivert Language Server (`sivlsp`) communicates over JSON-RPC using the
+Language Server Protocol request/response model. The capabilities it currently
+advertises are listed below.
 
 #### Supported Capabilities
 

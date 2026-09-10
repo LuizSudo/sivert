@@ -94,8 +94,6 @@ sivert/
 │   │   ├── garbage_collector.cpp
 │   │   ├── memory_pool.hpp
 │   │   ├── memory_pool.cpp
-│   │   ├── reference_counting.hpp
-│   │   ├── reference_counting.cpp
 │   │   └── builtin_functions.hpp
 │   │   └── builtin_functions.cpp
 │   │
@@ -574,7 +572,6 @@ private:
     // Gerenciamento de memória
     void generate_memory_management_code(ast::ASTNode* node);
     void insert_destructor_calls();
-    void generate_reference_counting();
 };
 
 } // namespace sivert::codegen
@@ -1367,3 +1364,43 @@ if __name__ == "__main__" {
 7. **Compile-time garantees**: Muitos erros detectados na compilação
 
 A linguagem Sivert oferece o melhor dos mundos: a performance de linguagens sistemas com a produtividade de linguagens de alto nível, tudo isso mantendo segurança de memória sem overhead de runtime.
+
+---
+## Processo de Release
+
+Uma release segue o fluxo descrito abaixo. A gate principal é a suíte de
+testes do repositório rodando de ponta a ponta no Linux (`ctest`), porque a
+geração de executáveis depende de LLVM 21 (linkado em `sivert_core`).
+
+1. **Versão**
+   - `CMakeLists.txt`: `SIVERT_VERSION_MAJOR/MINOR/PATCH` e
+     `SIVERT_VERSION_STRING` (consumidos por `configure_file` em
+     `include/sivert/version.hpp.in`).
+   - `ROADMAP.md` (badge de versão) e `PROJETO.md` em PT-BR espelham o mesmo
+     número.
+
+2. **Gate de qualidade (obrigatório antes do tag)**
+   - Build completo no Linux (`LLVM-21.1.0-Linux-X64`): compilador,
+     `sivert_tests`, `build-examples` (todos os exemplos = executáveis
+     corretos e relocáveis) e as ferramentas (`sivlsp`, `sivfmt`, `sivpm`,
+     `sivdb`).
+   - `ctest --output-on-failure`: as suítes (unit, integração, cross-platform,
+     exemplos de frontend, fuzz mínimo de robustez) passam; não deve haver
+     crash/hang no fuzz.
+   - Sanity check: `hello_world.sv`, `fibonacci.sv`, `ownership.sv`, `primes.sv`
+     compilando para executáveis que rodam e retornam 0.
+
+3. **CHANGELOG.md**
+   - Mantido em formato "Keep a Changelog": seção `[Unreleased]` migrada para
+     a versão acompanhada da data de corte.
+
+4. **Tag e release**
+   - `git tag vX.Y.Z` + `git push --tags`.
+   - `.github/workflows/release.yml` (trigger em tags) roda o matrix build e
+     cria o GitHub Release com artefatos por plataforma via
+     `softprops/action-gh-release`.
+   - A release só é criada depois que o build + testes do tag passam no CI.
+
+5. **Pós-release**
+   - Nova seção `[Unreleased]` no `CHANGELOG.md`; versão de dev continua em
+     `SIVERT_VERSION_STRING`.

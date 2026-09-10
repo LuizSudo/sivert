@@ -19,42 +19,31 @@ A comprehensive guide to programming in Sivert, from basic concepts to advanced 
 
 ### Installation
 
-#### Windows
-
-```powershell
-# Using installer
-Invoke-WebRequest -Uri "https://install.sivert-lang.org/install.ps1" | Invoke-Expression
-
-# Using package manager
-winget install Sivert.Sivert
-```
-
-#### Linux/macOS
-
-```bash
-# Using installer script
-curl -sSf https://install.sivert-lang.org | sh
-
-# Using package managers
-# Ubuntu/Debian
-sudo apt install sivert
-
-# Fedora
-sudo dnf install sivert
-
-# macOS
-brew install sivert
-```
+> Official binary packages (Windows `winget`, macOS `brew`, Linux `apt`/`dnf`)
+> are not published yet. To use the compiler today, build it from source as
+> described below.
 
 #### From Source
+
+Requirements:
+
+- CMake 3.24+
+- A C++23 compiler (GCC 13+, Clang 16+, or MSVC 2022)
+- LLVM 21 libraries (`llvm-config`)
 
 ```bash
 git clone https://github.com/sivert-lang/sivert.git
 cd sivert
-mkdir build && cd build
-cmake -DCMAKE_BUILD_TYPE=Release ..
-make -j$(nproc)
-sudo make install
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSIVERT_BUILD_TOOLS=ON -DSIVERT_BUILD_TESTS=ON
+cmake --build build --config Release -j$(nproc)
+```
+
+This produces the compiler `sivert` and the companion tools `sivlsp`,
+`sivfmt`, `sivpm`, and `sivdb` under `build/`. Optionally install them
+system-wide with:
+
+```bash
+cmake --install build
 ```
 
 ### Your First Program
@@ -84,12 +73,9 @@ cd my-project
 
 # Project structure
 my-project/
-├── sivpm.toml          # Package configuration
-├── src/
-│   └── main.sv         # Main source file
-├── tests/              # Test files
-├── examples/           # Example programs
-└── docs/               # Documentation
+├── sivpm.json         # Package configuration
+└── src/
+    └── main.sv        # Main source file
 ```
 
 ## Language Basics
@@ -147,6 +133,34 @@ function apply<T, U>(value: T, func: function(T) -> U) -> U {
 // Usage
 let result = apply(5, |x| x * 2)  // result = 10
 ```
+
+#### Extern Functions (FFI)
+
+`extern function` declares a function implemented outside Sivert (typically a
+C or C library), resolved at link time. Extern declarations have a signature
+but **no body**, and the generated code emits a declaration whose symbol name
+matches the source exactly — so it links against plain C symbols.
+
+```sivert
+// Declares sqlite3_open from libsqlite3; symbol must be provided at link time.
+extern function sqlite3_open(filename: string, db: &long) -> int
+
+function open_db(path: string) -> bool {
+    var handle: long
+    let rc = sqlite3_open(path, &handle)
+    return rc == 0
+}
+```
+
+Notes:
+- Types map to C machine types: `int` → `i32`, `long` → `i64`, `string` →
+  `i8*`, `&T` → pointer to `T`, `void` → `void`.
+- An extern function cannot have a body; a body after the signature is a
+  compile-time error.
+- Passing `-l <lib>` (and `-L <dir>` for the search path) on the command line
+  links the library. The FFI layer is a thin declaration bridge: pointer
+  arguments (`&long`) are passed through unchanged, so the C side owns the
+  ABI contract.
 
 ### Control Flow
 
@@ -271,76 +285,98 @@ function process_message(msg: Message) {
 
 ## Memory Management
 
-Sivert uses an ownership system similar to Rust, providing memory safety without garbage collection.
+Sivert enforces memory safety with an ownership model: every value has a
+single owner, values are either moved or borrowed (never both at once), and
+the compiler rejects programs that violate these rules *before code
+generation*. Generated executables for 1.0 do **not** include a garbage
+collector or reference-counting runtime — safe programs are validated
+statically in the analysis pipeline (ownership analysis, lifetime analysis,
+borrow checking).
 
 ### Ownership Rules
 
-1. Each value has a single owner
-2. When the owner goes out of scope, the value is dropped
-3. Values can be moved or borrowed, but not both simultaneously
+1. Each value has a single owner.
+2. When the owner goes out of scope, the value is released.
+3. Values can be moved or borrowed, but not both simultaneously.
 
 ```sivert
 // Ownership transfer (move)
-function take_ownership(s: String) {
+function take_ownership(s: string) {
     println(s)
-    // s is dropped here
+    // s is released here
 }
 
-let s1 = String::from("hello")
+let s1 = "hello"
 take_ownership(s1)
 // s1 is no longer valid here
 
-// Borrowing (reference)
-function borrow_string(s: &String) {
+// Borrowing (immutable reference)
+function borrow_string(s: &string) {
     println(s)
-    // s reference goes out of scope, but the original value remains
+    // the borrow ends here; the original value remains owned by the caller
 }
 
-let s2 = String::from("world")
+let s2 = "world"
 borrow_string(&s2)
 // s2 is still valid here
 ```
 
-### Lifetimes
+To make this concrete, here is the `ownership.sv` example shipped with the
+distribution (see `examples/`). It creates a value, borrows it immutably,
+then mutably borrows it, and finally moves it into another function:
 
 ```sivert
-// Explicit lifetime annotations
-function longest<'a>(x: &'a str, y: &'a str) -> &'a str {
-    if x.len() > y.len() {
-        x
-    } else {
-        y
-    }
+struct Buffer {
+    size: int,
+    mark: int
 }
 
-// Struct with lifetime
-struct ImportantExcerpt<'a> {
-    part: &'a str
+function create_buffer(size: int) -> Buffer {
+    return Buffer { size: size, mark: 0 }
 }
 
-impl<'a> ImportantExcerpt<'a> {
-    function level(&self) -> int {
-        3
+function read_buffer(buffer: &Buffer) {
+    println("Reading buffer:")
+    println(buffer.size.to_string())
+}
+
+function mark_buffer(buffer: &mut Buffer, value: int) {
+    buffer.mark = value
+}
+
+function process_buffer(buffer: Buffer) {
+    println("Processing buffer:")
+    println(buffer.size.to_string())
+}
+
+function main() -> int {
+    let mut buf = create_buffer(100)
+
+    read_buffer(&buf)        // immutable borrow
+    mark_buffer(&mut buf, 42) // mutable borrow
+    println(buf.mark.to_string())
+
+    process_buffer(buf)      // move: buf is no longer usable here
+
+    let mut total = 0
+    for i in 0..10 {
+        total = total + i
     }
+    println(total.to_string())
+
+    return 0
 }
 ```
 
-### Smart Pointers
+### What 1.0 does not provide
 
-```sivert
-use std::rc::Rc
-use std::cell::RefCell
+The following runtime mechanisms are **not** part of the generated code in
+1.0 and should not be expected in `use std::...` imports:
 
-// Reference counting
-let data = Rc::new(vec![1, 2, 3, 4, 5])
-let data1 = Rc::clone(&data)
-let data2 = Rc::clone(&data)
-
-// Interior mutability
-let value = RefCell::new(5)
-*value.borrow_mut() += 1
-println(value.borrow().to_string())  // 6
-```
+- No garbage collector or reference counting in generated executables.
+- No `Rc<T>` / `Arc<T>` / `RefCell<T>` smart-pointer runtime.
+- No explicit lifetime annotations (`<'a>`, `&'a T`); lifetimes are inferred
+  by the analysis pipeline and cannot be named in source today.
 
 ## Type System
 
@@ -629,14 +665,14 @@ let float: f64 = "3.14".parse().unwrap()
 
 ```bash
 # Create new project
-sivpm init my-project --template library
+sivpm init my-project
 
-# Add dependencies
-sivpm add collections ^1.0.0
-sivpm add --dev testing ^0.3.0
+# Install dependencies
+sivpm install
+sivpm install collections ^1.0.0
 
 # Build and test
-sivpm build --release
+sivpm build
 sivpm test
 
 # Publish

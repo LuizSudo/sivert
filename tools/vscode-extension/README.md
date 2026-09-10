@@ -8,14 +8,14 @@ Full language support for the Sivert programming language with LSP, formatting, 
 - **Syntax Highlighting**: Full syntax highlighting for Sivert source files
 - **Code Formatting**: Integration with `sivfmt` formatter
 - **Linting**: Real-time diagnostics and error detection
-- **Debugging**: Debug support via `sivdbg` debugger
+- **Debugging**: Debug support via `sivdb` debugger
 - **Snippets**: Code snippets for common patterns
 - **Package Management**: Integration with `sivpm` package manager
 
 ## Requirements
 
 - VS Code 1.74.0 or higher
-- Sivert toolchain installed (`sivlsp`, `sivfmt`, `sivpm`, `sivdbg`)
+- Sivert toolchain installed (`sivlsp`, `sivfmt`, `sivpm`, `sivdb`)
 
 ## Installation
 

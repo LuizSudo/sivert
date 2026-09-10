@@ -24,7 +24,7 @@
 - **Memory Analysis** — Ownership analysis, lifetime tracking, borrow checking
 - **Semantic Analysis** — Symbol table, type checking, structured error reporting
 - **LLVM Codegen** — IR generation, optimization, object emission
-- **Runtime** — Memory pool, GC fallback, reference counting
+- **Runtime** — Memory pool and GC library primitives (memory safety is enforced at compile time by the analysis pipeline; generated executables do not rely on a runtime GC or reference counting)
 - **CLI** — Multiple output formats and compilation modes
 
 ### In Development
@@ -47,7 +47,9 @@
 
 ### Windows (Visual Studio presets)
 
-1. Install LLVM 21+ and ensure `LLVM_DIR` points to LLVM's CMake package folder.
+1. Install LLVM 21+ so that `lld-link.exe` is on your `PATH` (the official
+   LLVM binaries ship both the CMake package and `lld-link`), and ensure
+   `LLVM_DIR` points to LLVM's CMake package folder.
 2. Configure and build using CMake presets:
 
 ```powershell
@@ -62,6 +64,43 @@ cmake --build --preset windows-x64-release
 
 # Run
 .\build-windows-x64-release\Release\sivert.exe --version
+```
+
+> **Linking**: `sivert` links generated `.exe` files through `lld-link`
+> (found on `PATH`, or set `SIVERT_LLD_TOOL=C:\llvm\bin\lld-link.exe` to point
+> at it explicitly). The MSVC toolchain and Windows SDK are discovered
+> automatically (via `vswhere`/environment variables), so no Developer
+> Command Prompt is needed.
+
+### macOS (Xcode Command Line Tools)
+
+1. Install **Xcode Command Line Tools** (`xcode-select --install`) and LLVM 21:
+
+```bash
+brew install llvm@21     # keg-only; see paths below
+export LLVM_DIR="$(brew --prefix llvm@21)/lib/cmake/llvm"
+export PATH="$(brew --prefix llvm@21)/bin:$PATH"   # provides clang/c++ + lld
+```
+
+2. Configure, build and run with the presets:
+
+```bash
+cmake --preset macos-arm64-release   # Apple Silicon
+cmake --build --preset macos-arm64-release
+./build-macos-arm64-release/sivert --version
+```
+
+> Linking on macOS uses the `c++`/`clang` driver by default (resolves the SDK
+> and code-signs automatically). If LLD is available it may be used via the
+> embedded Mach-O path, which auto-detects the SDK with `xcrun` and ad-hoc
+> signs arm64 output.
+
+### Linux (Ninja)
+
+```bash
+cmake --preset linux-x64-release
+cmake --build --preset linux-x64-release
+./build-linux-x64-release/sivert --version
 ```
 
 ### LLVM setup (Windows)
