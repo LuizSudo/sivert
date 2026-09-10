@@ -17,7 +17,6 @@ struct RuntimeConfig {
   size_t max_heap_size{256 * 1024 * 1024};  // 256 MB
   bool enable_gc{true};
   bool enable_memory_pool{true};
-  bool enable_reference_counting{true};
   bool strict_memory_checks{false};
   size_t gc_threshold{512 * 1024};  // 512 KB
   bool verbose{false};

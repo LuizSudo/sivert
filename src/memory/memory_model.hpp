@@ -186,6 +186,7 @@ struct BorrowInfo {
   Lifetime::ID borrow_lifetime;
   Position borrow_position;
   std::optional<Position> release_position;
+  bool is_sub_borrow{false};  // &container[i] / &obj.field (not a whole-var &x)
 
   BorrowInfo(std::string borrow_var, std::string from_var, bool mutable_flag,
              Lifetime::ID lifetime, Position pos)
@@ -233,7 +234,6 @@ enum class MemoryViolationKind {
   // Existing core violations
   USE_AFTER_MOVE,
   USE_AFTER_FREE,
-  MULTIPLE_MUT_BORROWS,
   MUT_BORROW_WITH_IMMUT,
   BORROW_OUTLIVES_OWNER,
   RETURN_LOCAL_REFERENCE,
@@ -262,8 +262,6 @@ inline std::string violation_kind_to_string(MemoryViolationKind kind) {
       return "use after move";
     case MemoryViolationKind::USE_AFTER_FREE:
       return "use after free";
-    case MemoryViolationKind::MULTIPLE_MUT_BORROWS:
-      return "multiple mutable borrows";
     case MemoryViolationKind::MUT_BORROW_WITH_IMMUT:
       return "mutable borrow with immutable borrow";
     case MemoryViolationKind::BORROW_OUTLIVES_OWNER:

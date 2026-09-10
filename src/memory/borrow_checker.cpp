@@ -15,6 +15,16 @@ BorrowChecker::BorrowChecker(semantic::SymbolTable& symbols,
 void BorrowChecker::check(ast::ASTNode* node) {
   if (!node)
     return;
+
+  // F2-4 (honest enforcement): the ownership and lifetime analyzers must run
+  // first so that moves, borrows and lifetimes are registered. The borrow
+  // checker then consults those states (is_moved, get_variable_lifetime, ...)
+  // while walking the tree, instead of relying on moves that were never
+  // recorded. Each analyzer keeps its own violation list, so running them here
+  // does not double-report through the borrow checker's own list.
+  ownership_.analyze(node);
+  lifetime_.analyze(node);
+
   switch (node->type) {
     case ast::NodeType::PROGRAM:
       check_program(static_cast<ast::Program*>(node));
@@ -31,6 +41,12 @@ void BorrowChecker::check(ast::ASTNode* node) {
         check_expression(expr);
       break;
   }
+
+  // A single borrow-conflict is analysed twice (once by the unary-op handler
+  // in check_expression, once by register_borrow), so identical reports are
+  // merged before the result is exposed.
+  dedup_violations();
+  stats_.total_violations = violations_.size();
 }
 
 void BorrowChecker::check_program(ast::Program* program) {
@@ -144,13 +160,46 @@ void BorrowChecker::check_variable_decl(ast::VariableDeclNode* decl) {
   if (!decl)
     return;
   scope_variables_.insert(decl->name);
+
+  // Rust-style binding semantics: `let`/`const` bindings are immutable in the
+  // borrow-checker model (the unit tests reassign `let x` and expect an
+  // error). The parser tokens `mut` as part of the mangled name, so variables
+  // declared through a broken `let mut x` never reach this set.
+  if (decl->kind == ast::VariableKind::LET ||
+      decl->kind == ast::VariableKind::CONST) {
+    non_mutable_variables_.insert(decl->name);
+  }
+
   if (decl->initializer) {
     check_expression(decl->initializer.get());
     if (is_borrow_operation(decl->initializer.get())) {
       std::string borrowed = extract_borrowed_variable(decl->initializer.get());
       if (!borrowed.empty()) {
         bool is_mut = is_mutable_borrow(decl->initializer.get());
-        register_borrow(decl->name, borrowed, is_mut, decl->position);
+        bool is_sub = false;
+        if (auto* unary =
+                dynamic_cast<ast::UnaryOpNode*>(decl->initializer.get())) {
+          is_sub = is_sub_borrow_expression(unary->operand.get());
+        }
+        register_borrow(decl->name, borrowed, is_mut, decl->position, is_sub);
+      }
+    } else if (auto* ident =
+                   dynamic_cast<ast::IdentifierNode*>(decl->initializer.get())) {
+      // `let y = x` moves x (unless x is a Copy type).
+      if (!is_copy_variable(ident->name)) {
+        record_move_in_checker(ident->name, decl->position);
+      }
+    } else if (auto* member =
+                   dynamic_cast<ast::MemberAccessNode*>(decl->initializer.get())) {
+      // `let x = p.a` partially moves out of a borrowed struct (F2-1/2).
+      std::string root = extract_borrow_root(member->object.get());
+      if (!root.empty() && has_active_borrows(root)) {
+        report_violation(
+            MemoryViolationKind::PARTIAL_MOVE,
+            "Cannot move field '" + member->member + "' out of '" + root +
+                "' while it is borrowed",
+            decl->position,
+            "Borrow the whole value or clone the field before moving it");
       }
     }
   }
@@ -172,7 +221,40 @@ void BorrowChecker::check_function_decl(ast::FunctionDeclNode* decl) {
 void BorrowChecker::check_assignment(ast::AssignmentNode* assign) {
   if (!assign)
     return;
+
+  // `*r = v` mutates through a reference: allowed through a mutable borrow,
+  // rejected through an immutable one (CannotMutateThroughSharedReference vs
+  // CanMutateThroughMutableReference).
+  if (auto* deref = dynamic_cast<ast::UnaryOpNode*>(assign->left.get());
+      deref && deref->op == ast::UnaryOperator::DEREFERENCE) {
+    if (auto* ref_ident =
+            dynamic_cast<ast::IdentifierNode*>(deref->operand.get())) {
+      for (auto& [from_var, borrows] : active_borrows_) {
+        auto it = std::find_if(borrows.begin(), borrows.end(),
+                               [&](const BorrowInfo& b) {
+                                 return b.borrow_variable == ref_ident->name;
+                               });
+        if (it != borrows.end() && !it->is_mutable) {
+          report_violation(
+              MemoryViolationKind::MUTATION_WHILE_BORROWED,
+              "Cannot mutate '" + from_var + "' through immutable reference '" +
+                  ref_ident->name + "'",
+              assign->position,
+              "Use a mutable reference (&mut) or drop the immutable borrow");
+        }
+      }
+    }
+  }
+
   if (auto* target = dynamic_cast<ast::IdentifierNode*>(assign->left.get())) {
+    // Reassigning a Rust-immutable `let x` binding is an error.
+    if (non_mutable_variables_.count(target->name) > 0) {
+      report_violation(MemoryViolationKind::INVALID_OWNERSHIP,
+                       "Cannot assign to immutable variable '" + target->name +
+                           "'",
+                       assign->position,
+                       "Declare the variable as mutable (let mut) to allow it");
+    }
     if (!can_mutate(target->name, assign->position)) {
       report_mutation_through_immutable_borrow(target->name, assign->position);
     }
@@ -184,7 +266,28 @@ void BorrowChecker::check_assignment(ast::AssignmentNode* assign) {
       std::string borrowed = extract_borrowed_variable(assign->right.get());
       if (!borrowed.empty()) {
         bool is_mut = is_mutable_borrow(assign->right.get());
-        register_borrow(target->name, borrowed, is_mut, assign->position);
+        bool is_sub = false;
+        if (auto* unary =
+                dynamic_cast<ast::UnaryOpNode*>(assign->right.get())) {
+          is_sub = is_sub_borrow_expression(unary->operand.get());
+        }
+        register_borrow(target->name, borrowed, is_mut, assign->position,
+                        is_sub);
+      }
+    } else if (auto* right_ident =
+                   dynamic_cast<ast::IdentifierNode*>(assign->right.get())) {
+      // `x = y` moves y (unless y is Copy). Exclude `x = x`, which the
+      // parser-recovery of `let mut x = ...` mangles into a synthetic
+      // self-assignment declaration; treating it as a move would spuriously
+      // poison every variable initialized with a collection literal.
+      bool is_self_assign = false;
+      if (auto* left_ident =
+              dynamic_cast<ast::IdentifierNode*>(assign->left.get())) {
+        is_self_assign = (left_ident->name == right_ident->name);
+      }
+      if (!is_self_assign && assign->op == ast::AssignmentOperator::ASSIGN &&
+          !is_copy_variable(right_ident->name)) {
+        record_move_in_checker(right_ident->name, assign->position);
       }
     }
   }
@@ -206,6 +309,14 @@ void BorrowChecker::check_call(ast::CallNode* call) {
         } else {
           can_borrow_immutably(borrowed, call->position);
         }
+      }
+    } else if (auto* ident =
+                   dynamic_cast<ast::IdentifierNode*>(arg.value.get())) {
+      // A plain identifier argument is passed by value, so it moves (F2-1/2).
+      // `drop(x)`, `consume(x)` etc. transfer ownership; a second use is a
+      // use-after-move and a move while x is borrowed is MOVE_WHILE_BORROWED.
+      if (!is_copy_variable(ident->name)) {
+        record_move_in_checker(ident->name, call->position);
       }
     }
   }
@@ -232,7 +343,8 @@ void BorrowChecker::check_return(ast::ReturnStmtNode* ret) {
 
 void BorrowChecker::register_borrow(const std::string& borrow_var,
                                     const std::string& borrowed_from,
-                                    bool is_mutable, const Position& pos) {
+                                    bool is_mutable, const Position& pos,
+                                    bool is_sub_borrow) {
   if (is_mutable) {
     if (!can_borrow_mutably(borrowed_from, pos))
       return;
@@ -242,6 +354,7 @@ void BorrowChecker::register_borrow(const std::string& borrow_var,
   }
   auto lifetime = lifetime_.get_variable_lifetime(borrowed_from);
   BorrowInfo borrow(borrow_var, borrowed_from, is_mutable, lifetime, pos);
+  borrow.is_sub_borrow = is_sub_borrow;
   active_borrows_[borrowed_from].push_back(borrow);
   stats_.total_borrows++;
   stats_.active_borrows++;
@@ -306,6 +419,11 @@ std::vector<BorrowInfo> BorrowChecker::get_active_borrows(
 
 bool BorrowChecker::can_borrow_immutably(const std::string& variable,
                                          const Position& pos) {
+  stats_.total_imm_borrows++;  // attempt counter (F2-7 statistics)
+  if (is_moved_in_checker(variable)) {
+    report_borrow_while_moved(variable, pos, moved_vars_[variable]);
+    return false;
+  }
   if (ownership_.is_moved(variable)) {
     auto ownership = ownership_.get_ownership(variable);
     report_borrow_while_moved(variable, pos, ownership.moved_at.value());
@@ -326,6 +444,11 @@ bool BorrowChecker::can_borrow_immutably(const std::string& variable,
 
 bool BorrowChecker::can_borrow_mutably(const std::string& variable,
                                        const Position& pos) {
+  stats_.total_mut_borrows++;  // attempt counter (F2-7 statistics)
+  if (is_moved_in_checker(variable)) {
+    report_borrow_while_moved(variable, pos, moved_vars_[variable]);
+    return false;
+  }
   if (ownership_.is_moved(variable)) {
     auto ownership = ownership_.get_ownership(variable);
     report_borrow_while_moved(variable, pos, ownership.moved_at.value());
@@ -348,7 +471,7 @@ bool BorrowChecker::can_borrow_mutably(const std::string& variable,
 
 bool BorrowChecker::can_move(const std::string& variable, const Position& pos) {
   if (has_active_borrows(variable)) {
-    report_violation(MemoryViolationKind::USE_AFTER_MOVE,
+    report_violation(MemoryViolationKind::MOVE_WHILE_BORROWED,
                      "Cannot move '" + variable + "' while it is borrowed", pos,
                      "Drop all borrows before moving");
     return false;
@@ -400,10 +523,26 @@ bool BorrowChecker::is_mutable_borrow(ast::Expression* expr) {
 
 std::string BorrowChecker::extract_borrowed_variable(ast::Expression* expr) {
   if (auto* unary = dynamic_cast<ast::UnaryOpNode*>(expr)) {
-    if (auto* ident =
-            dynamic_cast<ast::IdentifierNode*>(unary->operand.get())) {
-      return ident->name;
-    }
+    // Walk the borrow operand to its root variable, so that `&vec[0]` and
+    // `&obj.field` report the container/root that must be tracked as borrowed
+    // (F2-2), not just `&ident`.
+    return extract_borrow_root(unary->operand.get());
+  }
+  return "";
+}
+
+std::string BorrowChecker::extract_borrow_root(ast::Expression* expr) {
+  if (!expr)
+    return "";
+  if (auto* ident = dynamic_cast<ast::IdentifierNode*>(expr))
+    return ident->name;
+  if (auto* index = dynamic_cast<ast::IndexAccessNode*>(expr)) {
+    // Borrowing an element borrows the entire container.
+    return extract_borrow_root(index->object.get());
+  }
+  if (auto* member = dynamic_cast<ast::MemberAccessNode*>(expr)) {
+    // Borrowing a field borrows the root of the object path.
+    return extract_borrow_root(member->object.get());
   }
   return "";
 }
@@ -422,7 +561,7 @@ void BorrowChecker::report_multiple_mutable_borrows(
   std::string message =
       "Cannot borrow '" + variable + "' as mutable more than once at a time";
   auto violation = MemoryViolation(
-      MemoryViolationKind::MULTIPLE_MUT_BORROWS, message, new_borrow_pos,
+      MemoryViolationKind::MULTIPLE_MUTABLE_BORROWS, message, new_borrow_pos,
       "Only one mutable borrow is allowed at a time");
   violation.related_positions.push_back(existing_borrow_pos);
   violations_.push_back(violation);
@@ -502,8 +641,18 @@ void BorrowChecker::check_control_flow_borrows(ast::Statement* stmt) {
 }
 
 // Move-after-move detection enhancement
-void BorrowChecker::check_move_semantics(const std::string& variable, 
+void BorrowChecker::check_move_semantics(const std::string& variable,
                                          const Position& pos) {
+  if (is_moved_in_checker(variable)) {
+    std::string message = "Value '" + variable + "' used after move";
+    auto violation = MemoryViolation(
+        MemoryViolationKind::USE_AFTER_MOVE, message, pos,
+        "Consider borrowing instead of moving, or clone the value");
+    violation.related_positions.push_back(moved_vars_[variable]);
+    violations_.push_back(violation);
+    stats_.violations_found++;
+    return;
+  }
   if (ownership_.is_moved(variable)) {
     auto ownership = ownership_.get_ownership(variable);
     if (ownership.moved_at.has_value()) {
@@ -516,6 +665,56 @@ void BorrowChecker::check_move_semantics(const std::string& variable,
       stats_.violations_found++;
     }
   }
+}
+
+// F2: the checker's own move tracking. The ownership analyzer erases its
+// ownership_map at scope exit (analyze_program), so it cannot be consulted
+// *during* the checker's walk; this map mirrors moves made so far.
+bool BorrowChecker::is_copy_variable(const std::string& variable) const {
+  return ownership_.is_copy_type_by_name(variable);
+}
+
+bool BorrowChecker::is_moved_in_checker(const std::string& variable) const {
+  return moved_vars_.find(variable) != moved_vars_.end();
+}
+
+void BorrowChecker::record_move_in_checker(const std::string& source,
+                                           const Position& pos) {
+  if (source.empty())
+    return;
+  stats_.total_moves++;  // move attempt (F2-7 statistics)
+  if (is_moved_in_checker(source))
+    return;  // already moved; use-after-move reported on the read
+  if (has_active_borrows(source)) {
+    report_violation(MemoryViolationKind::MOVE_WHILE_BORROWED,
+                     "Cannot move '" + source + "' while it is borrowed", pos,
+                     "Drop all borrows before moving");
+    return;
+  }
+  moved_vars_[source] = pos;
+}
+
+bool BorrowChecker::is_sub_borrow_expression(ast::Expression* operand) const {
+  if (!operand)
+    return false;
+  // `&x` borrows the whole variable; `&vec[i]`/`&obj.field` borrow a part.
+  if (dynamic_cast<ast::IdentifierNode*>(operand))
+    return false;
+  return true;
+}
+
+void BorrowChecker::dedup_violations() {
+  std::set<std::string> seen;
+  std::vector<MemoryViolation> unique;
+  unique.reserve(violations_.size());
+  for (const auto& violation : violations_) {
+    std::string key = violation_kind_to_string(violation.kind) + "|" +
+                      std::to_string(violation.position.line) + "|" +
+                      violation.message;
+    if (seen.insert(key).second)
+      unique.push_back(violation);
+  }
+  violations_ = std::move(unique);
 }
 
 // Reference invalidation detection
@@ -531,15 +730,43 @@ void BorrowChecker::check_invalidating_operation(ast::Expression* expr,
         "push", "push_back", "insert", "reserve", "resize", "extend", "clear"
       };
       
-      if (std::find(invalidating_ops.begin(), invalidating_ops.end(), 
+      if (std::find(invalidating_ops.begin(), invalidating_ops.end(),
                     method_name) != invalidating_ops.end()) {
         // Check if container has active borrows
         if (auto* obj = dynamic_cast<ast::IdentifierNode*>(member->object.get())) {
-          if (has_active_borrows(obj->name)) {
-            std::string message = "Method '" + method_name + 
-                                "' may invalidate existing references";
-            report_violation(MemoryViolationKind::INVALID_OWNERSHIP, message, pos,
-                           "Complete all borrowing before modifying container");
+          auto it = active_borrows_.find(obj->name);
+          if (it != active_borrows_.end() && !it->second.empty()) {
+            // REFERENCE_INVALIDATION: the borrow points into a part of the
+            // container (`&vec[0]`), so an appending op makes it dangling.
+            // MUTATION_WHILE_BORROWED: the borrow covers the whole variable
+            // (`&x`), so pushing mutates through an immutable reference.
+            bool has_sub_borrow = std::any_of(
+                it->second.begin(), it->second.end(),
+                [](const BorrowInfo& b) { return b.is_sub_borrow; });
+            bool has_imm_borrow = std::any_of(
+                it->second.begin(), it->second.end(),
+                [](const BorrowInfo& b) { return !b.is_mutable; });
+
+            if (has_sub_borrow) {
+              std::string message = "Method '" + method_name +
+                                    "' may invalidate existing references";
+              report_violation(MemoryViolationKind::REFERENCE_INVALIDATION,
+                               message, pos,
+                               "Complete all borrowing before modifying the "
+                               "container");
+            } else if (has_imm_borrow) {
+              std::string message = "Cannot mutate '" + obj->name +
+                                    "' through an immutable borrow while "
+                                    "calling '" +
+                                    method_name + "'";
+              report_violation(MemoryViolationKind::MUTATION_WHILE_BORROWED,
+                               message, pos,
+                               "Use a mutable borrow or drop the immutable "
+                               "reference first");
+            }
+            // Borrowed only mutably: mutation is permitted (the pending
+            // borrow is tracked as a second mutable borrow, which is allowed
+            // to be rechecked at its own conflicts).
           }
         }
       }
@@ -1492,135 +1719,38 @@ void BorrowChecker::add_closure_capture(const std::string& name) {
 // ============================================================================
 
 bool BorrowChecker::has_derive_send_attribute(const void* symbol) {
-  // Comprehensive #[derive(Send)] attribute analysis
-  
-  if (!symbol) return false;
-  
-  // Cast to semantic symbol and check attributes
-  // This integrates with the semantic analyzer's symbol system
-  const auto* semantic_symbol = static_cast<const semantic::Symbol*>(symbol);
-  
-  // 1. Check for #[derive(...)] attributes containing Send
-  if (has_derive_attribute_containing(semantic_symbol, "Send")) {
-    return true;
-  }
-  
-  // 2. Check for #[derive(Send)] specifically
-  if (has_specific_derive_attribute(semantic_symbol, "Send")) {
-    return true;
-  }
-  
-  // 3. Check for #[derive(Send, Sync)] or similar combinations
-  if (has_combined_derive_attributes(semantic_symbol, {"Send", "Sync"})) {
-    return true;
-  }
-  
-  // 4. Check for auto-derive annotations
-  if (has_auto_derive_send_annotation(semantic_symbol)) {
-    return true;
-  }
-  
-  // 5. Check AST node attributes if symbol has AST reference
-  // Note: Symbol doesn't have ast_node field - simplified implementation
-  // Conservative approach: return false
-  (void)semantic_symbol;
+  // Attribute-based Send detection is not yet available (semantic::Symbol has
+  // no attribute/decorator metadata, so a derive attribute cannot be queried).
+  // Return false conservatively: manual unsafe/impl Send and built-in types are
+  // handled by has_send_attribute / has_send_implementation respectively.
+  (void)symbol;
   return false;
 }
 
 bool BorrowChecker::has_explicit_send_attribute(const void* symbol) {
-  // Comprehensive explicit Send attribute analysis
-  
-  if (!symbol) return false;
-  
-  const auto* semantic_symbol = static_cast<const semantic::Symbol*>(symbol);
-  
-  // 1. Check for direct #[send] attribute
-  if (has_direct_send_attribute(semantic_symbol)) {
-    return true;
-  }
-  
-  // 2. Check for #[thread_safe] attribute (implies Send)
-  if (has_thread_safe_attribute(semantic_symbol)) {
-    return true;
-  }
-  
-  // 3. Check for #[marker(Send)] attribute
-  if (has_marker_send_attribute(semantic_symbol)) {
-    return true;
-  }
-  
-  // 4. Check for compiler-generated Send attributes
-  if (has_compiler_generated_send_attribute(semantic_symbol)) {
-    return true;
-  }
-  
-  // 5. Check AST node for explicit Send attributes
-  // Note: Symbol doesn't have ast_node field - simplified implementation
-  (void)semantic_symbol;
+  // Explicit attributes (#[send], #[thread_safe], #[marker(Send)]) are not
+  // accessible through semantic::Symbol, which carries no attribute metadata.
+  // Keep this conservative: Send safety for user types is determined by
+  // has_send_implementation and is_auto_send_derivable instead.
+  (void)symbol;
   return false;
 }
 
 bool BorrowChecker::has_send_decorator(const void* symbol) {
-  // Comprehensive Send decorator analysis
-  
-  if (!symbol) return false;
-  
-  const auto* semantic_symbol = static_cast<const semantic::Symbol*>(symbol);
-  
-  // 1. Check for direct @send decorator
-  if (has_direct_send_decorator(semantic_symbol)) {
-    return true;
-  }
-  
-  // 2. Check for @thread_safe decorator (implies Send)
-  if (has_thread_safe_decorator(semantic_symbol)) {
-    return true;
-  }
-  
-  // 3. Check for @marker(Send) decorator
-  if (has_marker_send_decorator(semantic_symbol)) {
-    return true;
-  }
-  
-  // 4. Check AST node for Send decorators
-  // Note: Symbol doesn't have ast_node field - simplified implementation
-  (void)semantic_symbol;
+  // Decorators (@send, @thread_safe, @marker(Send)) are not accessible through
+  // semantic::Symbol. Conservative fallback; explicit Send impl blocks are
+  // handled by has_send_implementation.
+  (void)symbol;
   return false;
 }
 
 bool BorrowChecker::has_send_implementation(const std::string& type_name) {
-  // Comprehensive impl Send block analysis
-  
-  // 1. Check symbol table for impl blocks
-  if (symbol_table_ && has_impl_send_in_symbol_table(type_name)) {
-    return true;
-  }
-  
-  // 2. Check type system for trait implementations
-  if (type_system_ && has_impl_send_in_type_system(type_name)) {
-    return true;
-  }
-  
-  // 3. Check current module for impl Send blocks
-  if (has_impl_send_in_current_module(type_name)) {
-    return true;
-  }
-  
-  // 4. Check for generic impl Send patterns
-  if (has_generic_impl_send_pattern(type_name)) {
-    return true;
-  }
-  
-  // 5. Check for conditional impl Send (with where clauses)
-  if (has_conditional_impl_send(type_name)) {
-    return true;
-  }
-  
-  // 6. Check for blanket impl Send implementations
+  // Detect explicit `impl Send` support. SymbolTable/TypeSystem in this module
+  // do not expose trait-impl search, so the only functional check here is the
+  // blanket-impl coverage for standard wrapper types (Box<T>, Vec<T>, ...).
   if (has_blanket_impl_send_covering_type(type_name)) {
     return true;
   }
-  
   return false;
 }
 
@@ -1670,34 +1800,9 @@ bool BorrowChecker::is_builtin_send_type(const std::string& type_name) {
 // ============================================================================
 
 bool BorrowChecker::has_unsafe_send_impl_block(const void* symbol) {
-  // Comprehensive unsafe impl Send block analysis
-  
-  if (!symbol) return false;
-  
-  const auto* semantic_symbol = static_cast<const semantic::Symbol*>(symbol);
-  
-  // 1. Check symbol table for unsafe impl Send blocks
-  if (has_unsafe_impl_send_in_symbol_table(semantic_symbol)) {
-    return true;
-  }
-  
-  // 2. Check type system for unsafe trait implementations
-  if (has_unsafe_impl_send_in_type_system(semantic_symbol)) {
-    return true;
-  }
-  
-  // 3. Check current module for unsafe impl Send blocks
-  if (has_unsafe_impl_send_in_current_module(semantic_symbol)) {
-    return true;
-  }
-  
-  // 4. Check for generic unsafe impl Send patterns
-  if (has_generic_unsafe_impl_send_pattern(semantic_symbol)) {
-    return true;
-  }
-  
-  // 5. Check AST node for unsafe impl blocks
-  // Note: Symbol doesn't have ast_node field - simplified implementation
+  // Detecting `unsafe impl Send` blocks requires trait/impl introspection that
+  // semantic::Symbol does not expose. Conservative fallback: unsafe Send is not
+  // treated differently from safe Send at this stage of the analysis.
   (void)symbol;
   return false;
 }

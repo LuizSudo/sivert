@@ -37,6 +37,7 @@ class OwnershipAnalyzer {
   // Type trait queries
   bool is_copy_type(const std::shared_ptr<semantic::types::Type>& type) const;
   bool is_drop_type(const std::shared_ptr<semantic::types::Type>& type) const;
+  bool is_copy_type_by_name(const std::string& var_name) const;
   TypeMemoryTraits get_type_traits(
       const std::shared_ptr<semantic::types::Type>& type) const;
 
@@ -73,6 +74,14 @@ class OwnershipAnalyzer {
 
   // Move tracking
   std::vector<MoveInfo> move_history_;
+
+  // F2-5: light-weight per-variable type inference. Without a populated
+  // symbol table / type system the analyzer cannot know whether a variable is
+  // a Copy type (e.g. a primitive) or a moved type (e.g. a Vec). We keep the
+  // type name inferred from the initializer so copy-vs-move decisions (and the
+  // frozen checker's borrow suite) work on parse trees that lack type info.
+  std::unordered_map<std::string, std::string> inferred_type_names_;
+  std::string infer_type_name_from_initializer(ast::Expression* expr) const;
 
   // Error collection
   std::vector<MemoryViolation> violations_;

@@ -32,7 +32,7 @@ class BorrowChecker {
 
   void register_borrow(const std::string& borrow_var,
                        const std::string& borrowed_from, bool is_mutable,
-                       const Position& pos);
+                       const Position& pos, bool is_sub_borrow = false);
   void release_borrow(const std::string& borrow_var, const Position& pos);
   void release_all_borrows_of(const std::string& variable);
 
@@ -67,6 +67,10 @@ class BorrowChecker {
   std::vector<MemoryViolation> violations_;
   MemoryStats stats_;
 
+  // F2 move tracking + immutability (see methods above)
+  std::unordered_map<std::string, Position> moved_vars_;
+  std::unordered_set<std::string> non_mutable_variables_;
+
   void check_declaration(ast::Declaration* decl);
   void check_statement(ast::Statement* stmt);
   void check_expression(ast::Expression* expr);
@@ -81,6 +85,7 @@ class BorrowChecker {
   bool is_borrow_operation(ast::Expression* expr);
   bool is_mutable_borrow(ast::Expression* expr);
   std::string extract_borrowed_variable(ast::Expression* expr);
+  std::string extract_borrow_root(ast::Expression* expr);
 
   void report_violation(MemoryViolationKind kind, const std::string& message,
                         const Position& pos,
@@ -107,6 +112,15 @@ class BorrowChecker {
   bool check_lifetime_validity(const std::string& reference,
                                 const std::string& referent,
                                 const Position& pos);
+
+  // F2 move tracking: the checker keeps its own moved-variable map. The
+  // ownership analyzer's map is erased at scope exit (analyze_program), so it
+  // cannot be consulted while the checker walks the tree afterward.
+  bool is_copy_variable(const std::string& variable) const;
+  bool is_moved_in_checker(const std::string& variable) const;
+  void record_move_in_checker(const std::string& source, const Position& pos);
+  bool is_sub_borrow_expression(ast::Expression* operand) const;
+  void dedup_violations();
   
   // Send trait checking structures and methods
   enum class CaptureMode {
@@ -236,8 +250,6 @@ class BorrowChecker {
   
   // Derive attribute analysis helpers
   bool contains_trait_in_parameter_list(const std::string& param_value, const std::string& trait_name);
-  bool check_ast_node_derive_attributes(const void* ast_node, const std::string& trait_name);
-  bool has_implicit_derive_capability(const void* symbol, const std::string& trait_name);
   
   // Specific derive attribute parsing helpers
   bool parse_derive_parameter_for_trait(const semantic::AttributeParameter& param, const std::string& trait_name);

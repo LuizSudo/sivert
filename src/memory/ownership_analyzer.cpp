@@ -2,9 +2,9 @@
 #include "../parser/ast/expressions.hpp"
 #include "../parser/ast/statements.hpp"
 #include "../parser/ast/declarations.hpp"
+#include "../semantic/type_system/type_registry.hpp"
 #include <algorithm>
 #include <iostream>
-#include <set>
 
 namespace sivert::memory {
 
@@ -141,6 +141,11 @@ void OwnershipAnalyzer::analyze_variable_decl(ast::VariableDeclNode* decl) {
     analyze_expression(decl->initializer.get());
     track_variable_assignment(decl->name, decl->initializer.get(),
                               decl->position);
+
+    // F2-5: remember the cheaply-inferred type so copy-vs-move decisions
+    // survive on trees with no symbol table backing.
+    inferred_type_names_[decl->name] =
+        infer_type_name_from_initializer(decl->initializer.get());
   }
 }
 
@@ -216,6 +221,17 @@ void OwnershipAnalyzer::analyze_call(ast::CallNode* call) {
 
   for (auto& arg : call->arguments) {
     analyze_expression(arg.value.get());
+
+    // F2-1: Passing a value (identifier, no "&") to a function by value moves
+    // it. A plain IdentifierNode argument is always by-value syntactically (a
+    // borrow would be spelled `&x`, i.e. a UnaryOpNode), so for a non-Copy
+    // identifier we invalidate its ownership here. This makes a repeated
+    // `consume(x); consume(x);` report a use-after-move on the second call.
+    if (auto* ident = dynamic_cast<ast::IdentifierNode*>(arg.value.get())) {
+      if (!is_copy_type_by_name(ident->name)) {
+        invalidate_ownership(ident->name, call->position);
+      }
+    }
   }
 }
 
@@ -264,17 +280,10 @@ void OwnershipAnalyzer::track_variable_assignment(const std::string& var_name,
 
   // Check if value is an identifier (potential move)
   if (auto* ident = dynamic_cast<ast::IdentifierNode*>(value)) {
-    auto source_ownership = get_ownership(ident->name);
-
-    // Check if source type is Copy
-    auto symbol = symbols_.lookup(ident->name);
-    if (symbol && !symbol->type_name.empty()) {
-      // Simple check: primitive types are copy types
-      static const std::set<std::string> copy_types = {"int", "float", "bool", "char", "i32", "f64"};
-      if (copy_types.count(symbol->type_name) > 0) {
-        // Copy instead of move
-        return;
-      }
+    // Check if the source type is Copy (F2-5). Copy types are not moved;
+    // user-defined/composite types are conservatively treated as moves.
+    if (is_copy_type_by_name(ident->name)) {
+      return;
     }
 
     // Move semantics
@@ -365,6 +374,73 @@ bool OwnershipAnalyzer::is_copy_type(
 
   auto traits = get_type_traits(type);
   return traits.is_copy;
+}
+
+bool OwnershipAnalyzer::is_copy_type_by_name(
+    const std::string& var_name) const {
+  // Resolve the variable's declared type name through a small local registry
+  // that acknowledges the built-in primitives and the sized aliases used in
+  // source (i8..i64, u8..u64, f32/f64). User-defined composite types are never
+  // registered here, so they resolve to nullptr and are conservatively treated
+  // as non-Copy (moved, never silently copied).
+  auto symbol = symbols_.lookup(var_name);
+
+  std::string type_name;
+  if (!symbol || symbol->type_name.empty()) {
+    // F2-5: no symbol table entry (as in the unit tests) -> fall back to the
+    // type name inferred from the variable's initializer. This makes
+    // `let x = 42; let y = x` a copy, while `let x = vec![..]; let y = x`
+    // remains a move.
+    auto it = inferred_type_names_.find(var_name);
+    if (it != inferred_type_names_.end())
+      type_name = it->second;
+  } else {
+    type_name = symbol->type_name;
+  }
+
+  if (type_name.empty())
+    return false;
+
+  semantic::types::TypeRegistry registry;
+  registry.register_alias("i8", "char");
+  registry.register_alias("i16", "int");
+  registry.register_alias("i32", "int");
+  registry.register_alias("i64", "long");
+  registry.register_alias("u8", "char");
+  registry.register_alias("u16", "int");
+  registry.register_alias("u32", "int");
+  registry.register_alias("u64", "long");
+  registry.register_alias("f32", "float");
+  registry.register_alias("f64", "double");
+
+  auto type = registry.get_type(type_name);
+  return type && is_copy_type(type);
+}
+
+std::string OwnershipAnalyzer::infer_type_name_from_initializer(
+    ast::Expression* expr) const {
+  if (!expr)
+    return "";
+
+  // Literals give us exact primitive type names.
+  if (auto* literal = dynamic_cast<ast::IntegerLiteralNode*>(expr))
+    return "int";
+  if (dynamic_cast<ast::FloatLiteralNode*>(expr))
+    return "double";
+  if (dynamic_cast<ast::StringLiteralNode*>(expr))
+    return "string";
+  if (dynamic_cast<ast::BooleanLiteralNode*>(expr))
+    return "bool";
+
+  // `let y = x` inherits the source variable's type so primitive types stay
+  // detected as Copy through simple binding chains.
+  if (auto* ident = dynamic_cast<ast::IdentifierNode*>(expr)) {
+    auto it = inferred_type_names_.find(ident->name);
+    if (it != inferred_type_names_.end())
+      return it->second;
+  }
+
+  return "";
 }
 
 bool OwnershipAnalyzer::is_drop_type(

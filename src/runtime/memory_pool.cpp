@@ -17,8 +17,14 @@ MemoryPool::MemoryPool(size_t initial_size, size_t max_size)
 }
 
 MemoryPool::~MemoryPool() {
-  if (pool_start_) {
-    std::free(pool_start_);
+  // Free every block allocated by this pool (the initial block from the
+  // constructor as well as any grown blocks from allocate_new_block). Each
+  // block corresponds to exactly one std::malloc, so freeing each pointer once
+  // releases all memory with no double-free.
+  for (auto& block : blocks_) {
+    if (block.ptr) {
+      std::free(block.ptr);
+    }
   }
 }
 
@@ -73,7 +79,19 @@ void MemoryPool::deallocate(void* ptr) {
 }
 
 bool MemoryPool::owns(void* ptr) const {
-  return ptr >= pool_start_ && ptr < pool_end_;
+  if (!ptr)
+    return false;
+  // The pool may span multiple disjoint malloc'd blocks (the initial block plus
+  // any grown blocks). A pointer belongs to the pool if it falls inside any of
+  // those blocks. Do not rely on the [pool_start_, pool_end_] interval, which
+  // only reflects the most recently added block after a grow.
+  for (const auto& block : blocks_) {
+    if (ptr >= block.ptr &&
+        ptr < static_cast<char*>(block.ptr) + block.size) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void* MemoryPool::allocate_new_block(size_t size) {
@@ -109,13 +127,20 @@ void* MemoryPool::allocate_new_block(size_t size) {
 }
 
 void MemoryPool::merge_free_blocks() {
+  // Sorting and merging need at least two blocks; fewer is a no-op. Guard also
+  // prevents the size_t underflow (blocks_.size() - 1 == SIZE_MAX) when the
+  // block list is empty.
+  if (blocks_.size() < 2) {
+    return;
+  }
+
   // Sort blocks by address
   std::sort(
       blocks_.begin(), blocks_.end(),
       [](const MemoryBlock& a, const MemoryBlock& b) { return a.ptr < b.ptr; });
 
   // Merge adjacent free blocks
-  for (size_t i = 0; i < blocks_.size() - 1;) {
+  for (size_t i = 0; i + 1 < blocks_.size();) {
     if (!blocks_[i].in_use && !blocks_[i + 1].in_use) {
       void* end_of_first = static_cast<char*>(blocks_[i].ptr) + blocks_[i].size;
       if (end_of_first == blocks_[i + 1].ptr) {
