@@ -168,7 +168,7 @@
                 },
                 "sivert.debugger.path": {
                     "type": "string",
-                    "default": "sivdbg",
+                    "default": "sivdb",
                     "description": "Path to the Sivert debugger executable"
                 }
             }
