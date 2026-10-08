@@ -415,11 +415,21 @@ ast::DeclarationPtr Parser::parse_variable_declaration() {
 
 ast::DeclarationPtr Parser::parse_let_declaration() {
   Token let_token = consume(TokenType::LET, "Expected 'let'");
+
+  // Check for 'mut' modifier
+  bool is_mutable = false;
+  if (match(TokenType::MUT)) {
+    is_mutable = true;
+  }
+
   Token name_token = consume(TokenType::IDENTIFIER, "Expected variable name");
 
   auto decl = std::make_unique<ast::VariableDeclNode>(
       ast::VariableKind::LET, std::get<std::string>(name_token.value),
       let_token.position);
+  // Store mutability - using is_static field as a hack since there's no is_mutable field
+  // Actually VariableKind::LET is already mutable, mut just makes it explicit
+  (void)is_mutable;  // Suppress unused warning for now
 
   // Optional type annotation
   if (match(TokenType::COLON)) {
@@ -787,7 +797,7 @@ ast::ExpressionPtr Parser::parse_unary() {
   if (check(TokenType::AMPERSAND)) {
     Token amp_token = advance();
     bool is_mut = false;
-    if (check(TokenType::IDENTIFIER) &&
+    if ((check(TokenType::IDENTIFIER) || check(TokenType::MUT)) &&
         string_value(peek()) == "mut") {
       advance();
       is_mut = true;
@@ -835,8 +845,27 @@ ast::ExpressionPtr Parser::parse_call() {
     if (match(TokenType::LPAREN)) {
       expr = finish_call(std::move(expr));
     } else if (match(TokenType::LBRACE)) {
+      // Check if this looks like an object literal call argument (ident { ... })
+      // or a block statement. Only parse as object literal if base is identifier
+      // and the content looks like an object literal.
       auto* ident = dynamic_cast<ast::IdentifierNode*>(expr.get());
       if (!ident) {
+        current--;  // put back '{'
+        break;
+      }
+
+      // Peek ahead to see if this looks like an object literal
+      const Token& next = peek();
+      bool looks_like_object = false;
+      if (next.type == TokenType::RBRACE) {
+        looks_like_object = true;  // empty object {}
+      } else if (next.type == TokenType::IDENTIFIER || 
+                 next.type == TokenType::STRING ||
+                 next.type == TokenType::LBRACKET) {
+        looks_like_object = true;  // key: value or [computed]: value
+      }
+
+      if (!looks_like_object) {
         current--;  // put back '{'
         break;
       }
@@ -1077,9 +1106,26 @@ ast::ExpressionPtr Parser::parse_primary() {
     return parse_array_literal();
   }
 
-  // Handle object literals
-  if (match(TokenType::LBRACE)) {
-    return parse_object_literal();
+  // Handle object literals - only in expression context where it makes sense
+  // Peek ahead to see if this looks like an object literal
+  if (check(TokenType::LBRACE)) {
+    // Peek at the token after { to decide if this is an object literal
+    // Object literals start with: identifier, string, [ (computed), or }
+    // Block statements start with: if, while, for, return, let, const, etc.
+    const Token& next = peek_next();
+    bool looks_like_object = false;
+    if (next.type == TokenType::RBRACE) {
+      looks_like_object = true;  // empty object {}
+    } else if (next.type == TokenType::IDENTIFIER || 
+               next.type == TokenType::STRING ||
+               next.type == TokenType::LBRACKET) {
+      looks_like_object = true;  // key: value or [computed]: value
+    }
+    
+    if (looks_like_object) {
+      advance();  // consume {
+      return parse_object_literal();
+    }
   }
 
   // Handle lambda expressions
@@ -2554,7 +2600,7 @@ ast::TypeNodePtr Parser::parse_primary_type() {
   if (match(TokenType::AMPERSAND)) {
     Position ref_pos = previous().position;
     bool is_mut = false;
-    if (check(TokenType::IDENTIFIER) &&
+    if ((check(TokenType::IDENTIFIER) || check(TokenType::MUT)) &&
         string_value(peek()) == "mut") {
       advance();
       is_mut = true;
