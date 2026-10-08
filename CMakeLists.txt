@@ -109,52 +109,45 @@ separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 add_definitions(${LLVM_DEFINITIONS_LIST})
 link_directories(${LLVM_LIBRARY_DIRS})
 
-# LLVM libraries needed for compiler
-# Map the LLVM components we need to concrete library names
-llvm_map_components_to_libnames(llvm_libs
-  Core
-  Support
-  IRPrinter
-  IRReader
-  Target
-  TargetParser
-  Passes
-  Analysis
-  TransformUtils
-  ScalarOpts
-  InstCombine
- ipo
-  MC
-  BitReader
-  BitWriter
-  Linker
-  ExecutionEngine
-  JITLink
-  RuntimeDyld
-  Object
-  OrcJIT
-  native
-  AArch64CodeGen AArch64AsmParser AArch64Desc AArch64Disassembler AArch64Info
-  AMDGPUCodeGen AMDGPUAsmParser AMDGPUDesc AMDGPUDisassembler AMDGPUInfo
-  ARMCodeGen ARMAsmParser ARMDesc ARMDisassembler ARMInfo
-  AVRCodeGen AVRAsmParser AVRDesc AVRDisassembler AVRInfo
-  BPFCodeGen BPFAsmParser BPFDesc BPFDisassembler BPFInfo
-  HexagonCodeGen HexagonAsmParser HexagonDesc HexagonDisassembler HexagonInfo
-  LanaiCodeGen LanaiAsmParser LanaiDesc LanaiDisassembler LanaiInfo
-  LoongArchCodeGen LoongArchAsmParser LoongArchDesc LoongArchDisassembler LoongArchInfo
-  MipsCodeGen MipsAsmParser MipsDesc MipsDisassembler MipsInfo
-  MSP430CodeGen MSP430AsmParser MSP430Desc MSP430Disassembler MSP430Info
-  NVPTXCodeGen NVPTXDesc NVPTXInfo
-  PowerPCCodeGen PowerPCAsmParser PowerPCDesc PowerPCDisassembler PowerPCInfo
-  RISCVCodeGen RISCVAsmParser RISCVDesc RISCVDisassembler RISCVInfo
-  SparcCodeGen SparcAsmParser SparcDesc SparcDisassembler SparcInfo
-  SystemZCodeGen SystemZAsmParser SystemZDesc SystemZDisassembler SystemZInfo
-  VECodeGen VEAsmParser VEDesc VEDisassembler VEInfo
-  WebAssemblyCodeGen WebAssemblyAsmParser WebAssemblyDesc WebAssemblyDisassembler WebAssemblyInfo
-  SPIRVCodeGen SPIRVDesc SPIRVInfo SPIRVAnalysis
-  X86CodeGen X86AsmParser X86Desc X86Disassembler X86Info
-  XCoreCodeGen XCoreDesc XCoreDisassembler XCoreInfo
-)
+# Find llvm-config executable
+find_program(LLVM_CONFIG_EXECUTABLE NAMES llvm-config llvm-config-22 llvm-config-21
+    PATHS ${LLVM_TOOLS_BINARY_DIR} /usr/bin /usr/local/bin)
+
+# Use llvm-config to get the correct library list (handles shared vs static)
+if(LLVM_CONFIG_EXECUTABLE)
+    execute_process(
+        COMMAND ${LLVM_CONFIG_EXECUTABLE} --libs
+        OUTPUT_VARIABLE LLVM_LIBS_STR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    # Split by spaces, but keep -l flags intact
+    string(REGEX REPLACE "-l" ";-l" LLVM_LIBS_LIST ${LLVM_LIBS_STR})
+    # Remove empty entries
+    list(REMOVE_ITEM LLVM_LIBS_LIST "")
+
+    # Also get system libraries
+    execute_process(
+        COMMAND ${LLVM_CONFIG_EXECUTABLE} --system-libs
+        OUTPUT_VARIABLE LLVM_SYSTEM_LIBS_STR
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+    )
+    if(LLVM_SYSTEM_LIBS_STR)
+        string(REGEX REPLACE "-l" ";-l" LLVM_SYSTEM_LIBS_LIST ${LLVM_SYSTEM_LIBS_STR})
+        list(REMOVE_ITEM LLVM_SYSTEM_LIBS_LIST "")
+    else()
+        set(LLVM_SYSTEM_LIBS_LIST "")
+    endif()
+
+    set(llvm_libs ${LLVM_LIBS_LIST} ${LLVM_SYSTEM_LIBS_LIST})
+else()
+    message(WARNING "llvm-config not found, falling back to component mapping")
+    # Fallback to component mapping
+    llvm_map_components_to_libnames(llvm_libs
+      Core Support IRPrinter IRReader Target TargetParser Passes Analysis
+      TransformUtils ScalarOpts InstCombine ipo MC BitReader BitWriter Linker
+      ExecutionEngine JITLink RuntimeDyld Object OrcJIT native
+    )
+endif()
 
 message(STATUS "LLVM libraries: ${llvm_libs}")
 
@@ -429,15 +422,18 @@ if(WIN32)
     target_link_libraries(sivert_runtime PUBLIC ws2_32)
 endif()
 
+# CLI source files
+file(GLOB SIVERT_CLI_SOURCES "src/cli/*.cpp")
+
 # Core library (static or shared based on option)
 if(SIVERT_BUILD_SHARED_LIBS)
-    add_library(sivert_core SHARED ${SIVERT_CORE_SOURCES})
+    add_library(sivert_core SHARED ${SIVERT_CORE_SOURCES} ${SIVERT_CLI_SOURCES} src/main.cpp)
     set_target_properties(sivert_core PROPERTIES
         VERSION ${PROJECT_VERSION}
         SOVERSION ${PROJECT_VERSION_MAJOR}
     )
 else()
-    add_library(sivert_core STATIC ${SIVERT_CORE_SOURCES})
+    add_library(sivert_core STATIC ${SIVERT_CORE_SOURCES} ${SIVERT_CLI_SOURCES} src/main.cpp)
 endif()
 
 target_include_directories(sivert_core
@@ -485,7 +481,6 @@ file(GLOB SIVERT_CLI_SOURCES "src/cli/*.cpp")
 # Main executable: sivert (compiler + REPL)
 add_executable(sivert
     src/main.cpp
-    ${SIVERT_CLI_SOURCES}
 )
 
 target_link_libraries(sivert PRIVATE sivert_core ${llvm_libs})
