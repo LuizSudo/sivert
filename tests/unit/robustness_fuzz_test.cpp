@@ -144,7 +144,7 @@ class RobustnessFuzzTest : public ::testing::Test {
       auto ast = parser.parse();
 
       if (run_semantic && ast) {
-        SemanticAnalyzer analyzer;
+        sivert::semantic::SemanticAnalyzer analyzer;
         analyzer.analyze(*ast);
         (void)analyzer.has_errors();
       }

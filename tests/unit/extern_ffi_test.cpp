@@ -56,7 +56,7 @@ const ast::FunctionDeclNode* find_function(ast::Program& program,
 
 class ExternFfiTest : public ::testing::Test {
  protected:
-  SemanticAnalyzer analyzer_;
+  sivert::semantic::SemanticAnalyzer analyzer_;
 };
 
 TEST_F(ExternFfiTest, ExternTokenizedAsKeyword) {

@@ -237,7 +237,7 @@ TEST_F(TypeSystemAdvancedTest, ClassMemberManagement) {
 }
 
 TEST_F(TypeSystemAdvancedTest, ErrorReporting_ReportsPositionAndCode) {
-  sivert::lexer::Position pos{1, 5, 0};
+  sivert::Position pos{1, 5, 0};
   error_reporter->report_error("Type mismatch", pos, "SEMT001", "suggestion");
 
   EXPECT_FALSE(error_reporter->get_errors().empty());

@@ -61,7 +61,7 @@ bool frontend_ok(const std::string& source, std::string* diagnostic) {
       }
       return false;
     }
-    SemanticAnalyzer analyzer;
+    sivert::semantic::SemanticAnalyzer analyzer;
     analyzer.analyze(*ast);
     if (analyzer.has_errors()) {
       if (diagnostic) {
@@ -137,13 +137,13 @@ TEST_F(ExampleProgramsTest, ExamplesCompileWithoutBorrowCheckingViolations) {
     auto ast = parser.parse();
     ASSERT_TRUE(ast != nullptr) << example.file;
 
-    SemanticAnalyzer semantic;
+    sivert::semantic::SemanticAnalyzer semantic;
     semantic.analyze(*ast);
     ASSERT_FALSE(semantic.has_errors())
         << example.file << " failed semantic analysis";
 
     auto& symbols =
-        const_cast<semantic::SymbolTable&>(semantic.get_symbol_table());
+        const_cast<sivert::semantic::SymbolTable&>(semantic.get_symbol_table());
 
     memory::OwnershipAnalyzer ownership(symbols);
     ownership.analyze_program(ast.get());
