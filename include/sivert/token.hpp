@@ -81,6 +81,7 @@ enum class TokenType {
 
   // Keywords - Variable Declaration
   LET,
+  MUT,
   CONST,
   VAR,
   AUTO,

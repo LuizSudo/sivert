@@ -592,9 +592,9 @@ Token Lexer::scan_identifier() {
   TokenType type = KeywordMap::get_keyword_type(text);
 
   if (type == TokenType::TRUE) {
-    tokens.push_back(make_token(TokenType::BOOLEAN, true));
+    tokens.push_back(make_token(TokenType::TRUE, true));
   } else if (type == TokenType::FALSE) {
-    tokens.push_back(make_token(TokenType::BOOLEAN, false));
+    tokens.push_back(make_token(TokenType::FALSE, false));
   } else if (type != TokenType::IDENTIFIER) {
     tokens.push_back(make_token(type));
   } else {

@@ -13,6 +13,7 @@ void KeywordMap::initialize() {
 
   // Variable Declaration Keywords
   keywords["let"] = TokenType::LET;
+  keywords["mut"] = TokenType::MUT;
   keywords["const"] = TokenType::CONST;
   keywords["var"] = TokenType::VAR;
   keywords["auto"] = TokenType::AUTO;
@@ -260,6 +261,8 @@ const char* token_type_to_string(TokenType type) {
     // Keywords
     case TokenType::LET:
       return "LET";
+    case TokenType::MUT:
+      return "MUT";
     case TokenType::CONST:
       return "CONST";
     case TokenType::VAR:
