@@ -1,5 +1,7 @@
 #include "analyzer.hpp"
 #include "../parser/ast/declarations.hpp"
+#include <climits>
+#include <cstddef>
 
 namespace sivert::semantic {
 
@@ -186,7 +188,7 @@ void SemanticAnalyzer::check_unused_variables() {
   report_unused_variables();
 
   // Exit global scope
-  exit_scope(Position{INT_MAX, INT_MAX, INT_MAX});
+  exit_scope(Position{SIZE_MAX, SIZE_MAX, SIZE_MAX});
 }
 
 void SemanticAnalyzer::check_unused_variables(ast::Program& program) {
@@ -225,7 +227,7 @@ void SemanticAnalyzer::check_unused_variables(ast::Program& program) {
   report_unused_variables();
 
   // Exit global scope
-  exit_scope(Position{INT_MAX, INT_MAX, INT_MAX});
+  exit_scope(Position{SIZE_MAX, SIZE_MAX, SIZE_MAX});
 }
 
 void SemanticAnalyzer::check_unused_variables_auto(ast::Program* program) {
@@ -682,7 +684,7 @@ void SemanticAnalyzer::integrate_with_analysis_pipeline(ast::Program& program) {
   // Phase 3: Report findings
   report_unused_variables();
 
-  exit_scope(Position{INT_MAX, INT_MAX, INT_MAX});
+  exit_scope(Position{SIZE_MAX, SIZE_MAX, SIZE_MAX});
 }
 
 // ============================================================================
@@ -1002,6 +1004,7 @@ class SemanticAnalyzer::VariableDeclarationCollector : public NoOpASTVisitor {
 
     for (const auto& v : node.loop_variables) {
       analyzer_.declare_variable(v, node.position);
+      analyzer_.mark_variable_initialized(v, node.position);
     }
 
     // Only analyze initializer for declarations
