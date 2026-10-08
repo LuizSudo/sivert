@@ -27,6 +27,10 @@
 
 namespace sivert::codegen {
 
+// Bring LLVMCodeGenerator into scope for member definitions
+using sivert::codegen::LLVMCodeGenerator;
+
+// Anonymous namespace for internal helpers
 namespace {
 llvm::Type* builtin_type_by_name(llvm::LLVMContext& ctx,
                                  const std::string& name) {
@@ -471,7 +475,6 @@ void LLVMCodeGenerator::generate_statement(ast::Statement* stmt) {
       break;
     }
   }
-}
 
 llvm::Value* LLVMCodeGenerator::generate_expression(ast::Expression* expr) {
   if (!expr)
@@ -2689,7 +2692,7 @@ llvm::Value* LLVMCodeGenerator::generate_unary_op(ast::UnaryOpNode* expr) {
       const llvm::DataLayout& dl =
           module_manager_->get_module()->getDataLayout();
       if (!dl.isDefault()) {
-        bytes = dl.getTypeAllocSize(target_type).getFixedSize();
+        bytes = dl.getTypeAllocSize(target_type).getKnownMinValue();
       } else if (target_type->isIntegerTy()) {
         bytes = target_type->getIntegerBitWidth() / 8;
       } else if (target_type->isPointerTy()) {
@@ -3131,11 +3134,29 @@ llvm::Value* LLVMCodeGenerator::generate_call(ast::CallNode* expr) {
 
   llvm::Function* callee = it->second;
 
+  // Get the callee's function type to perform argument type conversion
+  llvm::FunctionType* callee_type = callee->getFunctionType();
+  unsigned num_params = callee_type->getNumParams();
+
   std::vector<llvm::Value*> args;
-  for (auto& arg : expr->arguments) {
-    llvm::Value* arg_val = generate_expression(arg.value.get());
+  for (size_t i = 0; i < expr->arguments.size(); ++i) {
+    llvm::Value* arg_val = generate_expression(expr->arguments[i].value.get());
     if (!arg_val)
       return nullptr;
+
+    // Perform type conversion if needed
+    if (i < num_params) {
+      llvm::Type* expected_type = callee_type->getParamType(i);
+      llvm::Type* actual_type = arg_val->getType();
+
+      if (actual_type != expected_type) {
+        // Insert implicit type conversion
+        arg_val = convert_type(arg_val, actual_type, expected_type, expr->position);
+        if (!arg_val)
+          return nullptr;
+      }
+    }
+
     args.push_back(arg_val);
   }
 
@@ -3942,6 +3963,89 @@ std::string LLVMCodeGenerator::get_type_name_from_node(
   }
 
   return "";
+}
+
+llvm::Value* LLVMCodeGenerator::convert_type(llvm::Value* value, llvm::Type* from_type, llvm::Type* to_type, const Position& pos) {
+  if (!value || from_type == to_type) {
+    return value;
+  }
+
+  // Integer to integer conversions
+  if (from_type->isIntegerTy() && to_type->isIntegerTy()) {
+    unsigned from_width = from_type->getIntegerBitWidth();
+    unsigned to_width = to_type->getIntegerBitWidth();
+
+    if (from_width < to_width) {
+      // Sign extend
+      return builder_->CreateSExt(value, to_type, "sext");
+    } else if (from_width > to_width) {
+      // Truncate
+      return builder_->CreateTrunc(value, to_type, "trunc");
+    }
+    return value;
+  }
+
+  // Float to float conversions
+  if (from_type->isFloatingPointTy() && to_type->isFloatingPointTy()) {
+    if (from_type->isDoubleTy() && to_type->isFloatTy()) {
+      return builder_->CreateFPTrunc(value, to_type, "fptrunc");
+    } else if (from_type->isFloatTy() && to_type->isDoubleTy()) {
+      return builder_->CreateFPExt(value, to_type, "fpext");
+    }
+    return value;
+  }
+
+  // Integer to float
+  if (from_type->isIntegerTy() && to_type->isFloatingPointTy()) {
+    if (to_type->isFloatTy()) {
+      return builder_->CreateSIToFP(value, to_type, "sitofp");
+    } else {
+      return builder_->CreateSIToFP(value, to_type, "sitofp");
+    }
+  }
+
+  // Float to integer
+  if (from_type->isFloatingPointTy() && to_type->isIntegerTy()) {
+    if (from_type->isFloatTy()) {
+      return builder_->CreateFPToSI(value, to_type, "fptosi");
+    } else {
+      return builder_->CreateFPToSI(value, to_type, "fptosi");
+    }
+  }
+
+  // Pointer to pointer (bitcast)
+  if (from_type->isPointerTy() && to_type->isPointerTy()) {
+    return builder_->CreateBitCast(value, to_type, "bitcast");
+  }
+
+  // Integer to pointer
+  if (from_type->isIntegerTy() && to_type->isPointerTy()) {
+    return builder_->CreateIntToPtr(value, to_type, "inttoptr");
+  }
+
+  // Pointer to integer
+  if (from_type->isPointerTy() && to_type->isIntegerTy()) {
+    return builder_->CreatePtrToInt(value, to_type, "ptrtoint");
+  }
+
+  // Boolean to integer
+  if (from_type->isIntegerTy(1) && to_type->isIntegerTy()) {
+    return builder_->CreateZExt(value, to_type, "zext");
+  }
+
+  // Unsupported conversion
+  std::string from_desc;
+  llvm::raw_string_ostream from_stream(from_desc);
+  from_type->print(from_stream);
+  from_stream.flush();
+
+  std::string to_desc;
+  llvm::raw_string_ostream to_stream(to_desc);
+  to_type->print(to_stream);
+  to_stream.flush();
+
+  codegen_error("Cannot convert from " + from_desc + " to " + to_desc, pos);
+  return nullptr;
 }
 
 // ============================================================================

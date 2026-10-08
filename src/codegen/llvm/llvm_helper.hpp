@@ -15,6 +15,7 @@ class LLVMTypeConverter {
   explicit LLVMTypeConverter(llvm::LLVMContext& context) : context_(context) {}
 
   llvm::Type* convert(const std::shared_ptr<semantic::types::Type>& type);
+  llvm::Type* get_i1_type() { return llvm::Type::getInt1Ty(context_); }
   llvm::Type* get_i8_type() { return llvm::Type::getInt8Ty(context_); }
   llvm::Type* get_i32_type() { return llvm::Type::getInt32Ty(context_); }
   llvm::Type* get_i64_type() { return llvm::Type::getInt64Ty(context_); }
@@ -34,7 +35,7 @@ class LLVMTypeConverter {
 class LLVMValueHelper {
  public:
   static llvm::Value* create_const_int(llvm::LLVMContext& ctx, int64_t value,
-                                       unsigned bits = 64);
+                                       unsigned bits = 32);
   static llvm::Value* create_const_float(llvm::LLVMContext& ctx, double value);
   static llvm::Value* create_const_bool(llvm::LLVMContext& ctx, bool value);
   static llvm::Value* create_const_string(llvm::IRBuilder<>& builder,

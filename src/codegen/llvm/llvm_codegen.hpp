@@ -14,6 +14,12 @@
 
 namespace sivert::codegen {
 
+// Bring sivert namespaces into scope for unqualified references within this namespace
+using namespace sivert::ast;
+using namespace sivert::semantic;
+using namespace sivert::memory;
+using namespace sivert::semantic::types;
+
 class LLVMCodeGenerator : public CodeGenerator {
  public:
   explicit LLVMCodeGenerator(const CodeGenOptions& options);
@@ -159,6 +165,7 @@ class LLVMCodeGenerator : public CodeGenerator {
   llvm::Type* get_pointee_type(llvm::Value* ptr);
 
   // Type conversion
+  llvm::Value* convert_type(llvm::Value* value, llvm::Type* from_type, llvm::Type* to_type, const Position& pos);
   llvm::Type* get_llvm_type(const std::shared_ptr<semantic::types::Type>& type);
   std::shared_ptr<semantic::types::Type> resolve_ast_type(
       ast::TypeNode* type_node);
