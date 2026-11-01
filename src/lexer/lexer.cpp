@@ -28,6 +28,7 @@ Lexer::Lexer(const std::string& source_code, const std::string& filename,
       position({1, 1, 0}),
       at_line_start(true),
       current_line_indent(0),
+      brace_depth(0),
       in_string_interpolation(false),
       panic_mode(false),
       max_errors(max_errors),
@@ -46,6 +47,7 @@ Lexer::Lexer(std::istream& input_stream, const std::string& filename,
       position({1, 1, 0}),
       at_line_start(true),
       current_line_indent(0),
+      brace_depth(0),
       in_string_interpolation(false),
       panic_mode(false),
       max_errors(max_errors),
@@ -90,6 +92,7 @@ void Lexer::reset() {
   position = {1, 1, 0};
   at_line_start = true;
   current_line_indent = 0;
+  brace_depth = 0;
   tokens.clear();
   errors.clear();
   in_string_interpolation = false;
@@ -130,8 +133,13 @@ void Lexer::remove_bom_if_present() {
 }
 
 void Lexer::scan_token() {
-  if (at_line_start) {
+  if (is_at_end())
+    return;
+
+  if (at_line_start && brace_depth == 0) {
     handle_indentation();
+    at_line_start = false;
+  } else if (at_line_start) {
     at_line_start = false;
   }
 
@@ -151,9 +159,12 @@ void Lexer::scan_token() {
       tokens.push_back(make_token(TokenType::RPAREN));
       break;
     case '{':
+      ++brace_depth;
       tokens.push_back(make_token(TokenType::LBRACE));
       break;
     case '}':
+      if (brace_depth > 0)
+        --brace_depth;
       tokens.push_back(make_token(TokenType::RBRACE));
       break;
     case '[':
@@ -468,21 +479,26 @@ Token Lexer::scan_number() {
   while (is_digit(peek()))
     advance();
 
-  // Check for float
+  // Decimal floats may use a fractional part, an exponent, or both.
+  bool is_float = false;
   if (peek() == '.' && is_digit(peek_next())) {
-    advance();  // consume '.'
-    while (is_digit(peek()))
-      advance();
+    is_float = true;
+    advance();
+    while (is_digit(peek())) advance();
+  }
 
-    // Scientific notation
-    if (peek() == 'e' || peek() == 'E') {
-      advance();
-      if (peek() == '+' || peek() == '-')
-        advance();
-      while (is_digit(peek()))
-        advance();
+  if (peek() == 'e' || peek() == 'E') {
+    is_float = true;
+    advance();
+    if (peek() == '+' || peek() == '-') advance();
+    const size_t exponent_start = current;
+    while (is_digit(peek())) advance();
+    if (current == exponent_start) {
+      report_error("Malformed numeric exponent", position);
     }
+  }
 
+  if (is_float) {
     std::string float_str = source.substr(start, current - start);
     double value = parse_float(float_str);
     tokens.push_back(make_token(TokenType::FLOAT, value));
@@ -744,11 +760,30 @@ void Lexer::handle_indentation() {
   size_t indent = count_leading_whitespace();
   current_line_indent = indent;
 
+  // Ignore a common file-wide indentation prefix (for example, code inside a
+  // raw string in a test or documentation snippet). Blank leading lines do
+  // not establish the indentation level.
+  const bool no_code_yet = std::all_of(tokens.begin(), tokens.end(),
+                                       [](const Token& token) {
+                                         return token.type == TokenType::NEWLINE;
+                                       });
+  if (no_code_yet && indent_stack.size() == 1) {
+    indent_stack.top() = indent;
+    return;
+  }
+
+  // A file-wide indentation prefix may end at a different column than it
+  // began (notably the closing delimiter of an indented raw string).
+  if (indent_stack.size() == 1 && indent < indent_stack.top()) {
+    indent_stack.top() = indent;
+    return;
+  }
+
   if (indent > indent_stack.top()) {
     indent_stack.push(indent);
     tokens.push_back(make_token(TokenType::INDENT));
   } else if (indent < indent_stack.top()) {
-    while (indent < indent_stack.top()) {
+    while (indent_stack.size() > 1 && indent < indent_stack.top()) {
       indent_stack.pop();
       tokens.push_back(make_token(TokenType::DEDENT));
     }

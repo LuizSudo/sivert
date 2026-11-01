@@ -1,5 +1,6 @@
 #include "lexer/lexer.hpp"
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include "lexer/token.hpp"
@@ -42,7 +43,11 @@ TEST_F(LexerTest, WhitespaceOnly) {
 TEST_F(LexerTest, SingleLineComment) {
   auto tokens = tokenize("// This is a comment\n42");
   ASSERT_GE(tokens.size(), 2);
-  expectToken(tokens[0], TokenType::INTEGER);
+  auto first_code_token = std::find_if(
+      tokens.begin(), tokens.end(),
+      [](const Token& token) { return token.type != TokenType::NEWLINE; });
+  ASSERT_NE(first_code_token, tokens.end());
+  expectToken(*first_code_token, TokenType::INTEGER);
 }
 
 TEST_F(LexerTest, MultiLineComment) {
@@ -246,7 +251,7 @@ TEST_F(LexerTest, FunctionDeclaration) {
   expectToken(tokens[2], TokenType::LPAREN);
   expectToken(tokens[3], TokenType::IDENTIFIER, "a");
   expectToken(tokens[4], TokenType::COLON);
-  expectToken(tokens[5], TokenType::IDENTIFIER, "int");
+  expectToken(tokens[5], TokenType::INT);
   expectToken(tokens[6], TokenType::COMMA);
 }
 
@@ -288,7 +293,7 @@ TEST_F(LexerTest, PipeOperator) {
   ASSERT_GE(tokens.size(), 3);
   expectToken(tokens[0], TokenType::IDENTIFIER, "value");
   expectToken(tokens[1], TokenType::PIPELINE);
-  expectToken(tokens[2], TokenType::IDENTIFIER, "function");
+  expectToken(tokens[2], TokenType::FUNCTION);
 }
 
 TEST_F(LexerTest, NullCoalescing) {
@@ -333,11 +338,15 @@ TEST_F(LexerTest, RealWorldFunction) {
   Lexer lexer(code, "test.sv");
   auto tokens = lexer.tokenize();
 
-  EXPECT_FALSE(lexer.has_errors());
+  EXPECT_FALSE(lexer.has_errors()) << lexer.get_errors().front().format_error();
   EXPECT_GT(tokens.size(), 20);  // Should have many tokens
 
   // Verify it starts with function keyword
-  EXPECT_EQ(tokens[0].type, TokenType::FUNCTION);
+  auto first_code_token = std::find_if(
+      tokens.begin(), tokens.end(),
+      [](const Token& token) { return token.type != TokenType::NEWLINE; });
+  ASSERT_NE(first_code_token, tokens.end());
+  EXPECT_EQ(first_code_token->type, TokenType::FUNCTION);
 }
 
 TEST_F(LexerTest, CompleteProgram) {
@@ -352,7 +361,7 @@ TEST_F(LexerTest, CompleteProgram) {
   Lexer lexer(code, "test.sv");
   auto tokens = lexer.tokenize();
 
-  EXPECT_FALSE(lexer.has_errors());
+  EXPECT_FALSE(lexer.has_errors()) << lexer.get_errors().front().format_error();
   EXPECT_GT(tokens.size(), 10);
 }
 

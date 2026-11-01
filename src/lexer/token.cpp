@@ -33,6 +33,7 @@ void KeywordMap::initialize() {
   keywords["enum"] = TokenType::ENUM;
   keywords["trait"] = TokenType::TRAIT;
   keywords["impl"] = TokenType::IMPL;
+  keywords["unsafe"] = TokenType::UNSAFE;
 
   // Control Flow Keywords
   keywords["if"] = TokenType::IF;

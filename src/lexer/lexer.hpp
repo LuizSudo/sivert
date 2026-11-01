@@ -31,6 +31,7 @@ class Lexer {
   std::stack<size_t> indent_stack;
   bool at_line_start;
   size_t current_line_indent;
+  size_t brace_depth;
 
   // State tracking
   bool in_string_interpolation;

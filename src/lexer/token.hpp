@@ -99,6 +99,7 @@ enum class TokenType {
   ENUM,
   TRAIT,
   IMPL,
+  UNSAFE,
 
   // Keywords - Control Flow
   IF,
