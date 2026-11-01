@@ -268,7 +268,7 @@ class PackageManager {
 
   // Publishing
   bool publish_package();
-  bool pack_package(const std::string& output_path = "");
+  std::string pack_package(const std::string& output_path = "");
 
   // Configuration
   struct Config {

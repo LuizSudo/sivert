@@ -1144,7 +1144,7 @@ void LSPServer::handle_text_document_document_symbol(const std::string& id,
                            {"character", symbol.selection_range.start.character}}},
                          {"end",
                           {{"line", symbol.selection_range.end.line},
-                           {"character", symbol.selection_range.end.character}}}}});
+                           {"character", symbol.selection_range.end.character}}}}}};
     if (symbol.detail) {
       symbol_json["detail"] = *symbol.detail;
     }

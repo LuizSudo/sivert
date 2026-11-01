@@ -2031,15 +2031,6 @@ int PackageManagerCLI::handle_publish(const CLIOptions& options) {
   }
   
   std::cout << "Publishing package..." << std::endl;
-  
-  // First pack the package
-  std::string package_path = pm.pack_package();
-  if (package_path.empty()) {
-    std::cerr << "Failed to create package archive" << std::endl;
-    return 1;
-  }
-  
-  // Then publish
   return pm.publish_package() ? 0 : 1;
 }
 
