@@ -70,6 +70,9 @@ class BorrowChecker {
   // F2 move tracking + immutability (see methods above)
   std::unordered_map<std::string, Position> moved_vars_;
   std::unordered_set<std::string> non_mutable_variables_;
+  bool inside_unsafe_ = false;
+  std::unordered_set<std::string> nullable_raw_pointers_;
+  std::unordered_set<std::string> proven_nonnull_raw_pointers_;
 
   void check_declaration(ast::Declaration* decl);
   void check_statement(ast::Statement* stmt);

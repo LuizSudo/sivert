@@ -74,6 +74,11 @@ void OwnershipAnalyzer::analyze_statement(ast::Statement* stmt) {
     return;
 
   switch (stmt->type) {
+    case ast::NodeType::DECLARATION_STMT: {
+      auto* declaration = static_cast<ast::DeclarationStmtNode*>(stmt);
+      analyze_declaration(declaration->declaration.get());
+      break;
+    }
     case ast::NodeType::RETURN_STMT:
       analyze_return(static_cast<ast::ReturnStmtNode*>(stmt));
       break;
@@ -93,6 +98,44 @@ void OwnershipAnalyzer::analyze_statement(ast::Statement* stmt) {
         analyze_statement(if_stmt->then_body.get());
       if (if_stmt->else_body)
         analyze_statement(if_stmt->else_body.get());
+      break;
+    }
+    case ast::NodeType::FOR_STMT: {
+      auto* loop = static_cast<ast::ForStmtNode*>(stmt);
+      if (loop->init)
+        analyze_statement(loop->init.get());
+      if (loop->condition)
+        analyze_expression(loop->condition.get());
+      if (loop->iterable)
+        analyze_expression(loop->iterable.get());
+      if (loop->body) {
+        // A loop body may execute repeatedly. The second pass detects a move
+        // that would make a later iteration use an already moved value.
+        analyze_statement(loop->body.get());
+        analyze_statement(loop->body.get());
+      }
+      if (loop->update)
+        analyze_expression(loop->update.get());
+      if (loop->else_body)
+        analyze_statement(loop->else_body.get());
+      break;
+    }
+    case ast::NodeType::WHILE_STMT: {
+      auto* loop = static_cast<ast::WhileStmtNode*>(stmt);
+      if (loop->condition)
+        analyze_expression(loop->condition.get());
+      if (loop->body) {
+        analyze_statement(loop->body.get());
+        analyze_statement(loop->body.get());
+      }
+      break;
+    }
+    case ast::NodeType::LOOP_STMT: {
+      auto* loop = static_cast<ast::LoopStmtNode*>(stmt);
+      if (loop->body) {
+        analyze_statement(loop->body.get());
+        analyze_statement(loop->body.get());
+      }
       break;
     }
     case ast::NodeType::EXPRESSION_STMT: {
@@ -125,6 +168,12 @@ void OwnershipAnalyzer::analyze_expression(ast::Expression* expr) {
       can_use_variable(ident->name, ident->position);
       break;
     }
+    case ast::NodeType::UNARY_OP: {
+      auto* unary = static_cast<ast::UnaryOpNode*>(expr);
+      if (unary->operand)
+        analyze_expression(unary->operand.get());
+      break;
+    }
     default:
       break;
   }
@@ -134,7 +183,7 @@ void OwnershipAnalyzer::analyze_variable_decl(ast::VariableDeclNode* decl) {
   if (!decl)
     return;
 
-  bool is_mutable = (decl->kind != ast::VariableKind::CONST);
+  bool is_mutable = decl->is_mutable;
   track_variable_declaration(decl->name, is_mutable, decl->position);
 
   if (decl->initializer) {
@@ -242,7 +291,12 @@ void OwnershipAnalyzer::analyze_return(ast::ReturnStmtNode* ret) {
   analyze_expression(ret->value.get());
 
   // Check for returning reference to local variable
-  if (auto* ident = dynamic_cast<ast::IdentifierNode*>(ret->value.get())) {
+  auto* unary = dynamic_cast<ast::UnaryOpNode*>(ret->value.get());
+  if (!unary || (unary->op != ast::UnaryOperator::REF &&
+                 unary->op != ast::UnaryOperator::REF_MUT))
+    return;
+  auto* ident = dynamic_cast<ast::IdentifierNode*>(unary->operand.get());
+  if (ident) {
     auto ownership = get_ownership(ident->name);
     if (ownership.region_id != 0) {
       auto region_it = regions_.find(ownership.region_id);

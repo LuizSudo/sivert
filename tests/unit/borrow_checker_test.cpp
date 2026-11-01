@@ -48,7 +48,8 @@ TEST_F(BorrowCheckerTest, SingleMutableBorrowAllowed) {
   ASSERT_TRUE(ast != nullptr);
 
   checker->check(ast.get());
-  EXPECT_FALSE(checker->has_violations());
+  EXPECT_FALSE(checker->has_violations())
+      << checker->get_violations().front().message;
 }
 
 TEST_F(BorrowCheckerTest, TwoMutableBorrowsConflict) {
@@ -89,7 +90,8 @@ TEST_F(BorrowCheckerTest, ImmutableBorrowsAllowedSimultaneously) {
   ASSERT_TRUE(ast != nullptr);
 
   checker->check(ast.get());
-  EXPECT_FALSE(checker->has_violations());
+  EXPECT_FALSE(checker->has_violations())
+      << checker->get_violations().front().message;
 }
 
 TEST_F(BorrowCheckerTest, MutableBorrowAfterImmutableEnds) {
@@ -104,7 +106,8 @@ TEST_F(BorrowCheckerTest, MutableBorrowAfterImmutableEnds) {
   ASSERT_TRUE(ast != nullptr);
 
   checker->check(ast.get());
-  EXPECT_FALSE(checker->has_violations());
+  EXPECT_FALSE(checker->has_violations())
+      << checker->get_violations().front().message;
 }
 
 // ============================================================================
@@ -156,7 +159,8 @@ TEST_F(BorrowCheckerTest, CopyTypesNotMoved) {
   ASSERT_TRUE(ast != nullptr);
 
   checker->check(ast.get());
-  EXPECT_FALSE(checker->has_violations());
+  EXPECT_FALSE(checker->has_violations())
+      << checker->get_violations().front().message;
 }
 
 TEST_F(BorrowCheckerTest, MoveWhileBorrowed) {
@@ -186,7 +190,8 @@ TEST_F(BorrowCheckerTest, PartialMoveFromStruct) {
 
   checker->check(ast.get());
   EXPECT_TRUE(checker->has_violations());
-  EXPECT_EQ(checker->get_violations()[0].kind,
+  ASSERT_FALSE(checker->get_violations().empty());
+  EXPECT_EQ(checker->get_violations().front().kind,
             MemoryViolationKind::PARTIAL_MOVE);
 }
 
@@ -204,8 +209,10 @@ TEST_F(BorrowCheckerTest, VectorPushInvalidatesReference) {
 
   checker->check(ast.get());
   EXPECT_TRUE(checker->has_violations());
-  EXPECT_EQ(checker->get_violations()[0].kind,
-            MemoryViolationKind::REFERENCE_INVALIDATION);
+  ASSERT_FALSE(checker->get_violations().empty());
+  EXPECT_EQ(checker->get_violations().front().kind,
+            MemoryViolationKind::REFERENCE_INVALIDATION)
+      << checker->get_violations().front().message;
 }
 
 TEST_F(BorrowCheckerTest, VectorReserveInvalidatesReference) {
@@ -335,8 +342,10 @@ TEST_F(BorrowCheckerTest, ReturnLocalReference) {
 
   checker->check(ast.get());
   EXPECT_TRUE(checker->has_violations());
-  EXPECT_EQ(checker->get_violations()[0].kind,
-            MemoryViolationKind::LIFETIME_ERROR);
+  const auto& violations = checker->get_violations();
+  ASSERT_FALSE(violations.empty())
+      << "Expected a lifetime violation for a reference to a local variable";
+  EXPECT_EQ(violations.front().kind, MemoryViolationKind::LIFETIME_ERROR);
 }
 
 TEST_F(BorrowCheckerTest, ReturnParameterReferenceOK) {
@@ -454,7 +463,8 @@ TEST_F(BorrowCheckerTest, TransmuteSizeMismatch) {
 
   checker->check(ast.get());
   EXPECT_TRUE(checker->has_violations());
-  EXPECT_EQ(checker->get_violations()[0].kind,
+  ASSERT_FALSE(checker->get_violations().empty());
+  EXPECT_EQ(checker->get_violations().front().kind,
             MemoryViolationKind::UNSAFE_ERROR);
 }
 
@@ -483,7 +493,8 @@ TEST_F(BorrowCheckerTest, CannotMutateWhileImmutablyBorrowed) {
 
   checker->check(ast.get());
   EXPECT_TRUE(checker->has_violations());
-  EXPECT_EQ(checker->get_violations()[0].kind,
+  ASSERT_FALSE(checker->get_violations().empty());
+  EXPECT_EQ(checker->get_violations().front().kind,
             MemoryViolationKind::MUTATION_WHILE_BORROWED);
 }
 

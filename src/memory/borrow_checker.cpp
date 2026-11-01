@@ -78,15 +78,26 @@ void BorrowChecker::check_statement(ast::Statement* stmt) {
   if (!stmt)
     return;
   switch (stmt->type) {
+    case ast::NodeType::DECLARATION_STMT: {
+      auto* declaration = static_cast<ast::DeclarationStmtNode*>(stmt);
+      check_declaration(declaration->declaration.get());
+      break;
+    }
     case ast::NodeType::RETURN_STMT:
       check_return(static_cast<ast::ReturnStmtNode*>(stmt));
       break;
     case ast::NodeType::BLOCK_STMT: {
       auto* block = static_cast<ast::BlockStmtNode*>(stmt);
+      const bool was_unsafe = inside_unsafe_;
+      if (block->is_unsafe) {
+        ++stats_.unsafe_blocks;
+        inside_unsafe_ = true;
+      }
       enter_scope();
       for (auto& s : block->statements)
         check_statement(s.get());
       exit_scope();
+      inside_unsafe_ = was_unsafe;
       break;
     }
     case ast::NodeType::IF_STMT: {
@@ -129,6 +140,13 @@ void BorrowChecker::check_expression(ast::Expression* expr) {
     }
     case ast::NodeType::UNARY_OP: {
       auto* unary = static_cast<ast::UnaryOpNode*>(expr);
+      if (inside_unsafe_ && unary->op == ast::UnaryOperator::DEREFERENCE) {
+        if (auto* id = dynamic_cast<ast::IdentifierNode*>(unary->operand.get());
+            id && nullable_raw_pointers_.count(id->name))
+          report_violation(MemoryViolationKind::UNSAFE_WARNING,
+              "Dereferencing possibly null raw pointer '" + id->name + "'",
+              unary->position, "Check the pointer before dereferencing it");
+      }
       if (unary->operand)
         check_expression(unary->operand.get());
       if (unary->op == ast::UnaryOperator::REF ||
@@ -148,7 +166,6 @@ void BorrowChecker::check_expression(ast::Expression* expr) {
     case ast::NodeType::IDENTIFIER: {
       auto* ident = static_cast<ast::IdentifierNode*>(expr);
       check_move_semantics(ident->name, ident->position);
-      ownership_.can_use_variable(ident->name, ident->position);
       break;
     }
     default:
@@ -161,16 +178,59 @@ void BorrowChecker::check_variable_decl(ast::VariableDeclNode* decl) {
     return;
   scope_variables_.insert(decl->name);
 
-  // Rust-style binding semantics: `let`/`const` bindings are immutable in the
-  // borrow-checker model (the unit tests reassign `let x` and expect an
-  // error). The parser tokens `mut` as part of the mangled name, so variables
-  // declared through a broken `let mut x` never reach this set.
-  if (decl->kind == ast::VariableKind::LET ||
-      decl->kind == ast::VariableKind::CONST) {
+  // Bindings are immutable unless the parser recorded an explicit `mut`.
+  if (!decl->is_mutable) {
     non_mutable_variables_.insert(decl->name);
   }
 
   if (decl->initializer) {
+    if (inside_unsafe_) {
+      bool is_null = decl->initializer->type == ast::NodeType::NULL_LITERAL ||
+                     decl->initializer->to_string() == "NullLiteral()";
+      if (auto* id = dynamic_cast<ast::IdentifierNode*>(decl->initializer.get()))
+        is_null = is_null || id->name == "null";
+      if (is_null) nullable_raw_pointers_.insert(decl->name);
+    }
+    if (inside_unsafe_) {
+      if (auto* unary = dynamic_cast<ast::UnaryOpNode*>(decl->initializer.get());
+          unary && unary->op == ast::UnaryOperator::DEREFERENCE) {
+        if (auto* id = dynamic_cast<ast::IdentifierNode*>(unary->operand.get());
+            id && nullable_raw_pointers_.count(id->name))
+          report_violation(MemoryViolationKind::UNSAFE_WARNING,
+              "Dereferencing possibly null raw pointer '" + id->name + "'",
+              unary->position, "Check the pointer before dereferencing it");
+      }
+    }
+    if (decl->declared_type)
+      variable_types_[decl->name] = decl->declared_type->to_string();
+    if (inside_unsafe_) {
+      if (auto* unary = dynamic_cast<ast::UnaryOpNode*>(decl->initializer.get());
+          unary && (unary->op == ast::UnaryOperator::REF ||
+                    unary->op == ast::UnaryOperator::REF_MUT))
+        proven_nonnull_raw_pointers_.insert(decl->name);
+    }
+    if (inside_unsafe_) {
+      if (auto* call = dynamic_cast<ast::CallNode*>(decl->initializer.get())) {
+        if (auto* callee = dynamic_cast<ast::IdentifierNode*>(call->callee.get());
+            callee && callee->name == "transmute" && decl->declared_type) {
+          std::string target = decl->declared_type->to_string();
+          auto* source = call->arguments.empty() ? nullptr :
+              dynamic_cast<ast::IdentifierNode*>(call->arguments.front().value.get());
+          auto source_type = source ? get_variable_type(source->name) : std::string{};
+          auto bits = [](const std::string& type) -> int {
+            if (type.find("i8") != std::string::npos || type.find("u8") != std::string::npos) return 8;
+            if (type.find("i16") != std::string::npos || type.find("u16") != std::string::npos) return 16;
+            if (type.find("i32") != std::string::npos || type.find("u32") != std::string::npos) return 32;
+            if (type.find("i64") != std::string::npos || type.find("u64") != std::string::npos) return 64;
+            return 0;
+          };
+          if (bits(source_type) && bits(target) && bits(source_type) != bits(target))
+            report_violation(MemoryViolationKind::UNSAFE_ERROR,
+                "transmute source and destination have different sizes", decl->position,
+                "Use types with identical sizes");
+        }
+      }
+    }
     check_expression(decl->initializer.get());
     if (is_borrow_operation(decl->initializer.get())) {
       std::string borrowed = extract_borrowed_variable(decl->initializer.get());
@@ -186,7 +246,7 @@ void BorrowChecker::check_variable_decl(ast::VariableDeclNode* decl) {
     } else if (auto* ident =
                    dynamic_cast<ast::IdentifierNode*>(decl->initializer.get())) {
       // `let y = x` moves x (unless x is a Copy type).
-      if (!is_copy_variable(ident->name)) {
+      if (ident->name != decl->name && !is_copy_variable(ident->name)) {
         record_move_in_checker(ident->name, decl->position);
       }
     } else if (auto* member =
@@ -336,7 +396,13 @@ void BorrowChecker::check_return(ast::ReturnStmtNode* ret) {
   if (is_borrow_operation(ret->value.get())) {
     std::string borrowed = extract_borrowed_variable(ret->value.get());
     if (!borrowed.empty()) {
-      lifetime_.check_return_lifetime(ret->value.get(), ret->position);
+      if (!lifetime_.check_return_lifetime(ret->value.get(), ret->position)) {
+        report_violation(
+            MemoryViolationKind::LIFETIME_ERROR,
+            "Returning a reference to local variable '" + borrowed + "'",
+            ret->position,
+            "Return an owned value or borrow from a function parameter");
+      }
     }
   }
 }
@@ -424,11 +490,6 @@ bool BorrowChecker::can_borrow_immutably(const std::string& variable,
     report_borrow_while_moved(variable, pos, moved_vars_[variable]);
     return false;
   }
-  if (ownership_.is_moved(variable)) {
-    auto ownership = ownership_.get_ownership(variable);
-    report_borrow_while_moved(variable, pos, ownership.moved_at.value());
-    return false;
-  }
   if (has_mutable_borrow(variable)) {
     auto borrows = get_active_borrows(variable);
     for (const auto& b : borrows) {
@@ -447,11 +508,6 @@ bool BorrowChecker::can_borrow_mutably(const std::string& variable,
   stats_.total_mut_borrows++;  // attempt counter (F2-7 statistics)
   if (is_moved_in_checker(variable)) {
     report_borrow_while_moved(variable, pos, moved_vars_[variable]);
-    return false;
-  }
-  if (ownership_.is_moved(variable)) {
-    auto ownership = ownership_.get_ownership(variable);
-    report_borrow_while_moved(variable, pos, ownership.moved_at.value());
     return false;
   }
   if (has_active_borrows(variable)) {
@@ -494,6 +550,10 @@ void BorrowChecker::enter_scope() {
 
 void BorrowChecker::exit_scope() {
   for (const auto& var : scope_variables_) {
+    // A reference ceases to be live when the reference binding leaves scope.
+    release_borrow(var, Position{});
+    // Any references into an owner also cease to be valid when that owner
+    // leaves scope.
     release_all_borrows_of(var);
   }
   if (!scope_variables_stack_.empty()) {
@@ -616,25 +676,42 @@ void BorrowChecker::check_control_flow_borrows(ast::Statement* stmt) {
   if (auto* if_stmt = dynamic_cast<ast::IfStmtNode*>(stmt)) {
     // Save current borrow state
     auto saved_borrows = active_borrows_;
+    auto saved_moves = moved_vars_;
     
     // Check then branch
     if (if_stmt->then_body) {
       check_statement(if_stmt->then_body.get());
     }
     auto then_borrows = active_borrows_;
+    auto then_moves = moved_vars_;
     
     // Restore and check else branch
     active_borrows_ = saved_borrows;
+    moved_vars_ = saved_moves;
     if (if_stmt->else_body) {
       check_statement(if_stmt->else_body.get());
     }
     auto else_borrows = active_borrows_;
+    auto else_moves = moved_vars_;
     
     // Merge borrow states - keep only borrows that exist in BOTH branches
     active_borrows_.clear();
     for (const auto& [var, borrows] : then_borrows) {
       if (else_borrows.find(var) != else_borrows.end()) {
         active_borrows_[var] = borrows;
+      }
+    }
+
+    // A value is definitely moved after the conditional only when both arms
+    // move it. With no else arm, preserve then-arm moves conservatively.
+    moved_vars_ = saved_moves;
+    if (!if_stmt->else_body) {
+      for (const auto& [name, pos] : then_moves)
+        moved_vars_.try_emplace(name, pos);
+    } else {
+      for (const auto& [name, pos] : then_moves) {
+        if (!saved_moves.contains(name) && else_moves.contains(name))
+          moved_vars_.try_emplace(name, pos);
       }
     }
   }
@@ -652,18 +729,6 @@ void BorrowChecker::check_move_semantics(const std::string& variable,
     violations_.push_back(violation);
     stats_.violations_found++;
     return;
-  }
-  if (ownership_.is_moved(variable)) {
-    auto ownership = ownership_.get_ownership(variable);
-    if (ownership.moved_at.has_value()) {
-      std::string message = "Value '" + variable + "' used after move";
-      auto violation = MemoryViolation(
-          MemoryViolationKind::USE_AFTER_MOVE, message, pos,
-          "Consider borrowing instead of moving, or clone the value");
-      violation.related_positions.push_back(ownership.moved_at.value());
-      violations_.push_back(violation);
-      stats_.violations_found++;
-    }
   }
 }
 

@@ -80,6 +80,11 @@ void LifetimeAnalyzer::analyze_statement(ast::Statement* stmt) {
     return;
 
   switch (stmt->type) {
+    case ast::NodeType::DECLARATION_STMT: {
+      auto* declaration = static_cast<ast::DeclarationStmtNode*>(stmt);
+      analyze_declaration(declaration->declaration.get());
+      break;
+    }
     case ast::NodeType::RETURN_STMT:
       analyze_return(static_cast<ast::ReturnStmtNode*>(stmt));
       break;
@@ -307,18 +312,20 @@ bool LifetimeAnalyzer::check_return_lifetime(ast::Expression* return_value,
   if (!return_value)
     return true;
 
-  auto return_lifetime = infer_expression_lifetime(return_value);
-
-  if (return_lifetime != 0 && return_lifetime != static_lifetime_) {
-    if (auto* ident = dynamic_cast<ast::IdentifierNode*>(return_value)) {
-      auto var_lifetime = get_variable_lifetime(ident->name);
-      if (var_lifetime == current_lifetime_) {
-        report_violation(
-            MemoryViolationKind::RETURN_LOCAL_REFERENCE,
-            "Returning reference to local variable '" + ident->name + "'", pos,
-            "Consider returning an owned value or using 'static lifetime");
-        return false;
-      }
+  auto* ident = dynamic_cast<ast::IdentifierNode*>(return_value);
+  if (!ident) {
+    if (auto* unary = dynamic_cast<ast::UnaryOpNode*>(return_value))
+      ident = dynamic_cast<ast::IdentifierNode*>(unary->operand.get());
+  }
+  if (ident) {
+    auto var_lifetime = get_variable_lifetime(ident->name);
+    if (var_lifetime != 0 && var_lifetime != static_lifetime_ &&
+        get_lifetime(var_lifetime).name == "block") {
+      report_violation(
+          MemoryViolationKind::RETURN_LOCAL_REFERENCE,
+          "Returning reference to local variable '" + ident->name + "'", pos,
+          "Consider returning an owned value or using 'static lifetime");
+      return false;
     }
   }
 

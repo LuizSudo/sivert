@@ -69,7 +69,8 @@ class OwnershipAnalyzer {
   std::unordered_map<Lifetime::ID, Lifetime> lifetimes_;
 
   // Memory regions
-  MemoryRegion::ID next_region_id_{0};
+  // Region zero is reserved for the static region in ownership checks.
+  MemoryRegion::ID next_region_id_{1};
   std::unordered_map<MemoryRegion::ID, MemoryRegion> regions_;
 
   // Move tracking
