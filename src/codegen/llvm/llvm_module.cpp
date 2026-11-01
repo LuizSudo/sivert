@@ -34,8 +34,8 @@ bool LLVMModuleManager::configure_target(
     const std::vector<std::string>& features) {
   std::string target_triple_str =
       triple.empty() ? llvm::sys::getDefaultTargetTriple() : triple;
-  module_->setTargetTriple(llvm::Triple(target_triple_str));
-  std::string target_triple = target_triple_str;  // For lookupTarget
+  llvm::Triple target_triple(target_triple_str);
+  module_->setTargetTriple(target_triple);
 
   std::string error;
   const llvm::Target* target =
@@ -56,10 +56,9 @@ bool LLVMModuleManager::configure_target(
 
   llvm::TargetOptions opt;
   // LLVM 21: Use Triple-based createTargetMachine
-  llvm::Triple llvm_triple(target_triple);
   target_machine_ =
       std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(
-          llvm_triple, cpu, feature_str, opt, llvm::Reloc::PIC_));
+          target_triple, cpu, feature_str, opt, llvm::Reloc::PIC_));
 
   if (!target_machine_) {
     return false;
@@ -96,6 +95,13 @@ bool LLVMModuleManager::emit_to_file(const std::string& filename,
                                      llvm::CodeGenFileType file_type) {
   if (!target_machine_) {
     llvm::errs() << "Error: Target machine not configured\n";
+    return false;
+  }
+
+  std::string verification_error;
+  if (!verify_module(verification_error)) {
+    llvm::errs() << "Refusing to emit invalid LLVM IR:\n"
+                 << verification_error << "\n";
     return false;
   }
 

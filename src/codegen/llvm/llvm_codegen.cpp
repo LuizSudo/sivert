@@ -18,12 +18,14 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/Support/TargetSelect.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Host.h>
 #include <chrono>
 #include <iostream>
+#include <unordered_set>
 
 namespace sivert::codegen {
 
@@ -235,6 +237,11 @@ bool LLVMCodeGenerator::emit_to_memory(std::vector<uint8_t>& buffer) {
     return false;
   }
 
+  if (!verify()) {
+    report_error("Refusing to emit invalid LLVM IR");
+    return false;
+  }
+
   auto* target_machine = module_manager_->get_target_machine();
   if (!target_machine) {
     report_error("No target machine configured");
@@ -279,10 +286,20 @@ bool LLVMCodeGenerator::emit_to_memory(std::vector<uint8_t>& buffer) {
       opt_level = llvm::OptimizationLevel::O3;
       break;
     case OptimizationLevel::Os:
+#if LLVM_VERSION_MAJOR >= 23
+      // LLVM 23 removed OptimizationLevel::Os; fall back to O2.
+      opt_level = llvm::OptimizationLevel::O2;
+#else
       opt_level = llvm::OptimizationLevel::Os;
+#endif
       break;
     case OptimizationLevel::Oz:
+#if LLVM_VERSION_MAJOR >= 23
+      // LLVM 23 removed OptimizationLevel::Oz; fall back to O2.
+      opt_level = llvm::OptimizationLevel::O2;
+#else
       opt_level = llvm::OptimizationLevel::Oz;
+#endif
       break;
     default:
       opt_level = llvm::OptimizationLevel::O0;
@@ -1795,6 +1812,11 @@ void LLVMCodeGenerator::generate_for_stmt(ast::ForStmtNode* stmt) {
   // Push loop context for break/continue
   loop_stack_.push_back({end_bb, inc_bb});
 
+  std::unordered_set<llvm::BasicBlock*> blocks_before_body;
+  for (auto& block : *current_function_) {
+    blocks_before_body.insert(&block);
+  }
+
   // FOR_IN / FOR_OF: bind the loop variable to iterable[index]
   if (effective_loop_type == ast::ForLoopType::FOR_IN ||
       effective_loop_type == ast::ForLoopType::FOR_OF) {
@@ -1845,6 +1867,17 @@ void LLVMCodeGenerator::generate_for_stmt(ast::ForStmtNode* stmt) {
     generate_statement(stmt->body.get());
   }
   loop_stack_.pop_back();
+
+  // Nested if/match/loop lowering can leave a reachable continuation block as
+  // the builder's insertion point. Close every newly created unterminated
+  // block with the loop's increment edge so LLVM never receives an incomplete
+  // CFG and all normal body paths continue the loop.
+  for (auto& block : *current_function_) {
+    if (!blocks_before_body.contains(&block) && !block.getTerminator()) {
+      llvm::IRBuilder<> end_builder(&block);
+      end_builder.CreateBr(inc_bb);
+    }
+  }
   if (!builder_->GetInsertBlock()->getTerminator())
     builder_->CreateBr(inc_bb);
 
@@ -1933,8 +1966,18 @@ void LLVMCodeGenerator::generate_while_stmt(ast::WhileStmtNode* stmt) {
   builder_->SetInsertPoint(body_bb);
   // Push loop context for break/continue (continue -> cond_bb, break -> end_bb)
   loop_stack_.push_back({end_bb, cond_bb});
+  std::unordered_set<llvm::BasicBlock*> blocks_before_body;
+  for (auto& block : *current_function_) {
+    blocks_before_body.insert(&block);
+  }
   generate_statement(stmt->body.get());
   loop_stack_.pop_back();
+  for (auto& block : *current_function_) {
+    if (!blocks_before_body.contains(&block) && !block.getTerminator()) {
+      llvm::IRBuilder<> end_builder(&block);
+      end_builder.CreateBr(cond_bb);
+    }
+  }
   if (!builder_->GetInsertBlock()->getTerminator()) {
     builder_->CreateBr(cond_bb);
   }
@@ -3030,7 +3073,9 @@ llvm::Value* LLVMCodeGenerator::generate_call(ast::CallNode* expr) {
                         expr->position);
           return nullptr;
         }
-        return builder_->CreateCall(method, args, "call");
+        return builder_->CreateCall(method, args,
+                                    method->getReturnType()->isVoidTy() ? ""
+                                                                        : "call");
       }
     }
 
@@ -3160,7 +3205,9 @@ llvm::Value* LLVMCodeGenerator::generate_call(ast::CallNode* expr) {
     args.push_back(arg_val);
   }
 
-  return builder_->CreateCall(callee, args, "call");
+  return builder_->CreateCall(callee, args,
+                              callee->getReturnType()->isVoidTy() ? ""
+                                                                  : "call");
 }
 
 llvm::Value* LLVMCodeGenerator::generate_member_access(
@@ -4132,7 +4179,7 @@ void LLVMCodeGenerator::declare_builtin_functions() {
         llvm::IRBuilder<> b(entry);
 
         llvm::Function* printf_func = get_printf_function();
-        llvm::Value* fmt = b.CreateGlobalStringPtr("%s\n", "println_fmt");
+        llvm::Value* fmt = b.CreateGlobalString("%s\n", "println_fmt");
 
         llvm::Value* str_arg = nullptr;
         if (println_func->arg_size() >= 1) {

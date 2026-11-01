@@ -105,7 +105,9 @@ llvm::Value* LLVMValueHelper::create_const_bool(llvm::LLVMContext& ctx,
 
 llvm::Value* LLVMValueHelper::create_const_string(llvm::IRBuilder<>& builder,
                                                   const std::string& str) {
-  return builder.CreateGlobalStringPtr(str);
+  // LLVM 23 removed CreateGlobalStringPtr; CreateGlobalString returns the
+  // GlobalVariable directly, which is already an opaque pointer.
+  return builder.CreateGlobalString(str);
 }
 
 llvm::Value* LLVMValueHelper::create_null_ptr(llvm::LLVMContext& ctx) {

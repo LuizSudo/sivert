@@ -51,7 +51,7 @@ endif()
 # Build options
 option(SIVERT_BUILD_TESTS "Build test suite" ON)
 option(SIVERT_BUILD_TOOLS "Build additional tools" ON)
-option(SIVERT_BUILD_EXAMPLES "Build example programs" ON)
+option(SIVERT_BUILD_EXAMPLES "Build example programs" OFF)
 option(SIVERT_BUILD_BENCHMARKS "Build benchmarks" ON)
 option(SIVERT_BUILD_DOCS "Build documentation with Doxygen" OFF)
 option(SIVERT_BUILD_SHARED_LIBS "Build shared libraries instead of static" OFF)
@@ -444,6 +444,10 @@ target_include_directories(sivert_core
     PRIVATE
         ${CMAKE_SOURCE_DIR}/src
 )
+
+# main.cpp also provides the CLI compile_file implementation used by the
+# library, but its process entry point belongs only in the sivert executable.
+target_compile_definitions(sivert_core PRIVATE SIVERT_LIBRARY_BUILD=1)
 
 target_link_libraries(sivert_core PUBLIC ${llvm_libs})
 target_link_libraries(sivert_core PUBLIC sivert_runtime)

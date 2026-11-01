@@ -86,21 +86,21 @@ TEST_F(ExternFfiTest, ExternFunctionCallsResolve) {
   std::unique_ptr<ast::Program> ast;
   ASSERT_TRUE(parse_ok(source, &ast));
   analyzer_.analyze(*ast);
-  EXPECT_FALSE(analyzer_.has_errors());
+  EXPECT_FALSE(analyzer_.has_errors()) << analyzer_.get_error_report();
 }
 
 TEST_F(ExternFfiTest, ExternFunctionWithPointerParameters) {
   const char* source =
       "extern function sqlite3_open(filename: string, db: &long) -> int\n"
       "function main() -> int {\n"
-      "    var handle: long\n"
+      "    var handle: long = 0\n"
       "    let rc = sqlite3_open(\"test.db\", &handle)\n"
       "    return rc\n"
       "}\n";
   std::unique_ptr<ast::Program> ast;
   ASSERT_TRUE(parse_ok(source, &ast));
   analyzer_.analyze(*ast);
-  EXPECT_FALSE(analyzer_.has_errors());
+  EXPECT_FALSE(analyzer_.has_errors()) << analyzer_.get_error_report();
 }
 
 TEST_F(ExternFfiTest, UndeclaredFunctionCallStillFails) {

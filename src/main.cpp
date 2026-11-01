@@ -1099,6 +1099,14 @@ int compile_file(const cli::CompilerOptions& options) {
       return 1;
     }
 
+    // Never hand malformed IR to LLVM's target codegen passes. LLVM assumes
+    // structurally valid control flow here and may crash instead of reporting
+    // a useful error when a lowering path leaves a block unterminated.
+    if (!codegen.verify()) {
+      utils::Logger::error("Generated LLVM IR is invalid");
+      return 1;
+    }
+
     utils::Logger::info("Code generation complete");
 
     // Phase 6: Optimization
@@ -1214,6 +1222,7 @@ int compile_file(const cli::CompilerOptions& options) {
 /**
  * Main entry point
  */
+#if !defined(SIVERT_LIBRARY_BUILD)
 int main(int argc, char** argv) {
   // Remember the compiler binary directory for runtime library discovery.
   if (argc > 0 && argv[0] && *argv[0]) {
@@ -1270,3 +1279,4 @@ int main(int argc, char** argv) {
 
   return result;
 }
+#endif  // !SIVERT_LIBRARY_BUILD
