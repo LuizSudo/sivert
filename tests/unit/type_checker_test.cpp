@@ -396,7 +396,7 @@ TEST_F(TypeCheckerTest, GenericFunctionInference) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
 }
 
 TEST_F(TypeCheckerTest, GenericStructInstantiation) {
@@ -407,7 +407,7 @@ TEST_F(TypeCheckerTest, GenericStructInstantiation) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
 }
 
 // Trait Type Checking

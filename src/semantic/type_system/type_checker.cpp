@@ -149,7 +149,7 @@ void TypeChecker::check_program(Program& program) {
     }
     if (auto* tr = dynamic_cast<TraitDeclNode*>(decl.get())) {
       if (!registry_.get(tr->name)) {
-        registry_.register_type(tr->name, std::make_shared<ClassType>(tr->name));
+        registry_.register_type(tr->name, std::make_shared<TraitType>(tr->name));
       }
       Symbol sym{tr->name, SymbolKind::TRAIT, tr->position, tr->name, false,
                  tr->is_exported};
@@ -168,6 +168,13 @@ void TypeChecker::check_program(Program& program) {
     auto* f = dynamic_cast<FunctionDeclNode*>(decl.get());
     if (!f) {
       continue;
+    }
+
+    for (const auto& type_param : f->type_parameters) {
+      if (type_param) {
+        generic_parameters_[type_param->name] = std::make_shared<GenericType>(
+            type_param->name, std::vector<std::shared_ptr<Type>>{});
+      }
     }
 
     std::vector<std::shared_ptr<Type>> param_types;
@@ -199,6 +206,42 @@ void TypeChecker::check_program(Program& program) {
 
   // Analyze program
   program.accept(*this);
+
+  // Validate trait contracts from the source declarations as well. Keeping
+  // this pass over the AST avoids relying on registry entries that may be
+  // shadowed by forward declarations during the first pass.
+  auto named_type = [](const ast::TypeNode* type) -> std::string {
+    if (auto* ref = dynamic_cast<const ast::TypeReferenceNode*>(type))
+      return ref->name;
+    if (auto* simple = dynamic_cast<const ast::SimpleTypeNode*>(type))
+      return simple->name;
+    return {};
+  };
+  std::unordered_map<std::string, std::unordered_set<std::string>> required;
+  for (const auto& decl : program.declarations) {
+    auto* trait = dynamic_cast<TraitDeclNode*>(decl.get());
+    if (!trait) continue;
+    for (const auto& member : trait->members) {
+      auto* method = dynamic_cast<FunctionDeclNode*>(member.get());
+      if (method && (!method->body || method->body->statements.empty()))
+        required[trait->name].insert(method->name);
+    }
+  }
+  for (const auto& decl : program.declarations) {
+    auto* impl = dynamic_cast<ImplDeclNode*>(decl.get());
+    if (!impl || !impl->trait_type || !*impl->trait_type) continue;
+    const auto trait_name = named_type(impl->trait_type->get());
+    auto missing = required.find(trait_name);
+    if (trait_name.empty() || missing == required.end()) continue;
+    std::unordered_set<std::string> methods;
+    for (const auto& member : impl->members)
+      if (auto* method = dynamic_cast<FunctionDeclNode*>(member.get()))
+        methods.insert(method->name);
+    for (const auto& method : missing->second)
+      if (!methods.contains(method))
+        error(impl->position, "Trait implementation for '" + trait_name +
+              "' is missing required method '" + method + "'", "SEM744");
+  }
 }
 
 std::shared_ptr<Type> TypeChecker::get_type(const ASTNode* node) const {
@@ -231,6 +274,9 @@ std::shared_ptr<Type> TypeChecker::resolve_type_annotation(
     return nullptr;
 
   if (auto* simple = dynamic_cast<const ast::SimpleTypeNode*>(type_node.get())) {
+    if (auto it = generic_parameters_.find(simple->name);
+        it != generic_parameters_.end())
+      return it->second;
     if (auto t = registry_.get(simple->name)) {
       return t;
     }
@@ -239,6 +285,9 @@ std::shared_ptr<Type> TypeChecker::resolve_type_annotation(
   }
 
   if (auto* ref = dynamic_cast<const ast::TypeReferenceNode*>(type_node.get())) {
+    if (auto it = generic_parameters_.find(ref->name);
+        it != generic_parameters_.end())
+      return it->second;
     if (auto t = registry_.get(ref->name)) {
       return t;
     }
@@ -353,7 +402,7 @@ bool TypeChecker::check_type_compatibility(const Type& expected,
                                            const Type& actual,
                                            const Position& pos,
                                            const std::string& context) {
-  if (!registry_.are_compatible(expected, actual)) {
+  if (!registry_.can_convert(actual, expected)) {
     std::string ctx = context.empty() ? std::string("") : (" in " + context);
     error(pos,
           "Type mismatch" + ctx + ": expected '" + expected.to_string() +
@@ -380,13 +429,19 @@ void TypeChecker::check_binary_operation(ast::BinaryOpNode& node) {
     case BO::DIVIDE:
     case BO::MODULO:
     case BO::POWER: {
-      if (node.op == BO::ADD &&
-          (lt->name == "string" || rt->name == "string")) {
+      if (node.op == BO::ADD && lt->name == "string" && rt->name == "string") {
         set_type(&node, registry_.string_type());
         break;
       }
 
       if (lt->is_numeric() && rt->is_numeric()) {
+        if (lt->name != rt->name) {
+          error(node.position,
+                "Arithmetic operands must have matching numeric types",
+                "SEM301");
+          set_type(&node, registry_.void_type());
+          break;
+        }
         auto ct = registry_.common_type(*lt, *rt);
         set_type(&node, ct ? ct : registry_.int_type());
       } else {
@@ -404,6 +459,21 @@ void TypeChecker::check_binary_operation(ast::BinaryOpNode& node) {
     case BO::GREATER_EQUAL:
     case BO::LOGICAL_AND:
     case BO::LOGICAL_OR: {
+      const bool logical = node.op == BO::LOGICAL_AND ||
+                           node.op == BO::LOGICAL_OR;
+      const bool valid = logical
+                             ? (lt->name == "bool" && rt->name == "bool")
+                             : (node.op == BO::EQUAL || node.op == BO::NOT_EQUAL
+                                    ? registry_.are_compatible(*lt, *rt) ||
+                                          (lt->is_numeric() && rt->is_numeric())
+                                    : (lt->is_numeric() && rt->is_numeric() &&
+                                       lt->name == rt->name));
+      if (!valid) {
+        error(node.position,
+              logical ? "Logical operators require boolean operands"
+                      : "Comparison operands have incompatible types",
+              "SEM303");
+      }
       set_type(&node, registry_.bool_type());
       break;
     }
@@ -475,6 +545,33 @@ void TypeChecker::check_function_call(ast::CallNode& node) {
     if (auto* ident =
             dynamic_cast<ast::IdentifierNode*>(node.callee.get())) {
       if (auto t = registry_.get(ident->name)) {
+        if (t->kind == TypeKind::CLASS && !node.arguments.empty()) {
+          auto cls = std::static_pointer_cast<ClassType>(t);
+          if (auto* literal = dynamic_cast<ObjectLiteralNode*>(
+                  node.arguments.front().value.get())) {
+            for (const auto& property : literal->properties) {
+              auto* field = cls->find_member(property.key);
+              if (!field || field->kind != ClassMember::MemberKind::FIELD) {
+                error(property.value ? property.value->position : node.position,
+                      "Unknown field '" + property.key + "' in '" +
+                          ident->name + "' initializer",
+                      "SEM702");
+                continue;
+              }
+              if (property.value) {
+                property.value->accept(*this);
+                if (field->type) {
+                  auto actual = get_type(property.value.get());
+                  if (actual)
+                    check_type_compatibility(*field->type, *actual,
+                                             property.value->position,
+                                             "struct field '" + property.key +
+                                                 "'");
+                }
+              }
+            }
+          }
+        }
         set_type(&node, t);
         return;
       }
@@ -532,7 +629,7 @@ void TypeChecker::check_function_call(ast::CallNode& node) {
     }
 
     auto param_type = fn->parameters[i];
-    if (!registry_.are_compatible(*param_type, *arg_type)) {
+    if (!registry_.can_convert(*arg_type, *param_type)) {
       error(node.arguments[i].value->position,
             "Type mismatch for argument " + std::to_string(i + 1) +
                 ": expected '" + param_type->to_string() + "', got '" +
@@ -615,8 +712,15 @@ void TypeChecker::visit(ArrayLiteralNode& node) {
   for (size_t i = 1; i < node.elements.size(); ++i) {
     node.elements[i]->accept(*this);
     auto t = get_type(node.elements[i].get());
-    if (t && elem_t)
-      elem_t = registry_.common_type(*elem_t, *t);
+    if (t && elem_t) {
+      auto common = registry_.common_type(*elem_t, *t);
+      if (!common) {
+        error(node.elements[i]->position,
+              "Array elements must have compatible types", "SEM304");
+      } else {
+        elem_t = std::move(common);
+      }
+    }
   }
   set_type(&node,
            registry_.make_array(elem_t ? elem_t : registry_.void_type()));
@@ -904,6 +1008,11 @@ void TypeChecker::visit(MemberAccessNode& node) {
       set_type(&node, mem->type ? mem->type : registry_.void_type());
       return;
     }
+    if (!node.is_safe_navigation) {
+      error(node.position, "Unknown member '" + node.member + "' on type '" +
+                               obj_t->to_string() + "'",
+            "SEM703");
+    }
   }
 
   set_type(&node, registry_.void_type());
@@ -1152,7 +1261,7 @@ void TypeChecker::visit(VariableDeclNode& node) {
 
   std::shared_ptr<Type> final_t = nullptr;
   if (declared && init) {
-    if (!registry_.are_compatible(*declared, *init)) {
+    if (!registry_.can_convert(*init, *declared)) {
       error(node.position,
             "Initializer type '" + init->to_string() +
                 "' is not compatible with declared type '" +
@@ -1176,7 +1285,7 @@ void TypeChecker::visit(VariableDeclNode& node) {
              SymbolKind::VARIABLE,
              node.position,
              final_t->to_string(),
-             node.kind != VariableKind::CONST,
+             node.is_mutable,
              node.is_exported};
   if (!symbols_.define(sym)) {
     error(node.position, "Redeclaration of variable '" + node.name + "'",
@@ -1224,8 +1333,8 @@ void TypeChecker::visit(FunctionDeclNode& node) {
   if (node.body)
     node.body->accept(*this);
   if (ret->name != "void" && !has_returned_ && !node.is_external) {
-    warning(node.position, "Function may exit without returning a value",
-            "SEMW201");
+    error(node.position, "Function may exit without returning a value",
+          "SEM503");
   }
   exit_function_context();
 
@@ -1269,6 +1378,13 @@ void TypeChecker::visit(StructDeclNode& node) {
   for (auto& b : node.base_structs)
     cls->base_classes.push_back(b.name);
   registry_.register_type(node.name, cls);
+
+  for (const auto& type_param : node.type_parameters) {
+    if (type_param) {
+      generic_parameters_[type_param->name] = std::make_shared<GenericType>(
+          type_param->name, std::vector<std::shared_ptr<Type>>{});
+    }
+  }
 
   symbols_.push_scope();
   for (auto& member : node.members) {
@@ -1554,7 +1670,9 @@ void TypeChecker::visit(EnumDeclNode& node) {
 
 void TypeChecker::visit(TraitDeclNode& node) {
   // Create comprehensive trait type with full trait semantics
-  auto trait_type = std::make_shared<TraitType>(node.name);
+  auto trait_type = std::dynamic_pointer_cast<TraitType>(registry_.get(node.name));
+  if (!trait_type)
+    trait_type = std::make_shared<TraitType>(node.name);
 
   // Process super traits (trait inheritance)
   for (const auto& super_trait_name : node.super_traits) {
@@ -1746,7 +1864,10 @@ void TypeChecker::visit(TraitDeclNode& node) {
       auto method_type = registry_.make_function(param_types, return_type);
 
       // Determine if it's a required or default method
-      bool has_body = (func_decl->body != nullptr);
+      // The parser represents a body-less trait signature as an empty block.
+      // An empty implementation block remains a valid implementation.
+      bool has_body = func_decl->body != nullptr &&
+                      !func_decl->body->statements.empty();
       if (has_body) {
         // Default method (has implementation)
         if (!trait_type->add_default_method(func_decl->name, method_type)) {
@@ -1814,7 +1935,35 @@ void TypeChecker::visit(TraitDeclNode& node) {
 }
 
 void TypeChecker::visit(ImplDeclNode& node) {
-  // Implementation blocks don't introduce new types directly
+  // Validate required members when an implementation targets a trait.
+  if (node.trait_type.has_value() && *node.trait_type) {
+    std::string trait_name = (*node.trait_type)->to_string();
+    if (auto* reference = dynamic_cast<ast::TypeReferenceNode*>(
+            node.trait_type->get())) {
+      trait_name = reference->name;
+    } else if (auto* simple = dynamic_cast<ast::SimpleTypeNode*>(
+                   node.trait_type->get())) {
+      trait_name = simple->name;
+    }
+    auto trait_base = registry_.get(trait_name);
+    if (trait_base && trait_base->kind == TypeKind::TRAIT) {
+      auto trait = std::static_pointer_cast<TraitType>(trait_base);
+      std::unordered_set<std::string> implemented;
+      for (const auto& member : node.members) {
+        if (auto* function = dynamic_cast<FunctionDeclNode*>(member.get()))
+          implemented.insert(function->name);
+      }
+      for (const auto& required : trait->required_methods) {
+        if (!implemented.contains(required.name)) {
+          error(node.position,
+                "Trait implementation for '" + trait_name +
+                    "' is missing required method '" + required.name + "'",
+                "SEM744");
+        }
+      }
+    }
+  }
+
   symbols_.push_scope();
   for (auto& m : node.members)
     m->accept(*this);

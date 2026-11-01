@@ -1,5 +1,6 @@
 #include "analyzer.hpp"
 #include "../parser/ast/declarations.hpp"
+#include "../parser/ast/types.hpp"
 #include <climits>
 #include <cstddef>
 
@@ -127,7 +128,12 @@ void SemanticAnalyzer::validate_main_function(ast::Program& program) {
 
         // Check return type (should be void or int)
         if (func->return_type) {
-          auto ret_str = func->return_type->to_string();
+          std::string ret_str = func->return_type->to_string();
+          if (const auto* simple =
+                  dynamic_cast<const ast::SimpleTypeNode*>(
+                      func->return_type.get())) {
+            ret_str = simple->name;
+          }
           if (ret_str != "void" && ret_str != "int") {
             reporter_.report_warning(
                 "Main function should return 'void' or 'int'", func->position,

@@ -29,7 +29,7 @@ TEST_F(SemanticAnalyzerTest, SimpleVariableDeclaration) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
 
   auto& symbol_table = analyzer->get_symbol_table();
   auto symbol = symbol_table.lookup("x");
@@ -55,7 +55,7 @@ TEST_F(SemanticAnalyzerTest, UndeclaredVariableError) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_TRUE(analyzer->has_errors());
+  EXPECT_TRUE(analyzer->has_errors()) << analyzer->get_error_report();
 
   auto errors = analyzer->get_errors();
   EXPECT_GT(errors.size(), 0);
@@ -84,7 +84,7 @@ TEST_F(SemanticAnalyzerTest, VariableShadowing) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
   // Shadowing should be allowed in nested scope
 }
 
@@ -318,7 +318,7 @@ TEST_F(SemanticAnalyzerTest, IfElseStatementAnalysis) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
 }
 
 TEST_F(SemanticAnalyzerTest, WhileLoopAnalysis) {
@@ -343,7 +343,7 @@ TEST_F(SemanticAnalyzerTest, ForLoopAnalysis) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
 }
 
 // Mutability Tests
@@ -380,7 +380,7 @@ TEST_F(SemanticAnalyzerTest, GenericFunctionDeclaration) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
 }
 
 TEST_F(SemanticAnalyzerTest, GenericStructDeclaration) {
@@ -392,7 +392,7 @@ TEST_F(SemanticAnalyzerTest, GenericStructDeclaration) {
   ASSERT_TRUE(ast != nullptr);
 
   analyzer->analyze(*ast);
-  EXPECT_FALSE(analyzer->has_errors());
+  EXPECT_FALSE(analyzer->has_errors()) << analyzer->get_error_report();
 }
 
 // Trait Tests
@@ -440,8 +440,7 @@ TEST_F(SemanticAnalyzerTest, IncompleteTraitImplementation) {
         }
     )");
   ASSERT_TRUE(ast != nullptr);
-
   analyzer->analyze(*ast);
-  EXPECT_TRUE(analyzer->has_errors());
+  EXPECT_TRUE(analyzer->has_errors()) << analyzer->get_error_report();
   // Should report missing trait method
 }

@@ -235,6 +235,7 @@ TypeRegistry::TypeRegistry() {
   // Register common aliases
   register_alias("boolean", "bool");
   register_alias("integer", "int");
+  register_alias("i32", "int");
   register_alias("i64", "long");
 }
 
@@ -538,6 +539,12 @@ bool TypeRegistry::can_convert(const Type& from, const Type& to) const {
   if (from.is_compatible_with(to))
     return true;
 
+  // An uninstantiated GenericType represents a type parameter. Compatibility
+  // is deferred until its call site supplies a concrete argument type.
+  if (to.kind == TypeKind::GENERIC &&
+      static_cast<const GenericType&>(to).type_arguments.empty())
+    return true;
+
   // Numeric conversions
   if (from.is_numeric() && to.is_numeric())
     return true;
@@ -665,7 +672,7 @@ bool ClassType::add_method(const std::string& method_name,
   method.is_virtual = is_virtual;
 
   // Add to methods vector and update index
-  size_t index = methods.size();
+  size_t index = fields.size() + methods.size();
   methods.push_back(std::move(method));
   member_index[method_name] = index;
 

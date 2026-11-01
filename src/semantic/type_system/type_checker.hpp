@@ -23,6 +23,7 @@ class TypeChecker : public ast::ASTVisitor {
 
   // Predeclared function types (for recursion and builtins)
   std::unordered_map<std::string, std::shared_ptr<Type>> function_types_;
+  std::unordered_map<std::string, std::shared_ptr<Type>> generic_parameters_;
 
   // Control flow tracking
   std::stack<std::shared_ptr<Type>> expected_return_types_;
