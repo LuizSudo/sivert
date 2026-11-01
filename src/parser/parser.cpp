@@ -73,6 +73,7 @@ std::unique_ptr<ast::Expression> Parser::parse_expression() {
 
 std::unique_ptr<ast::Statement> Parser::parse_statement() {
   try {
+    skip_newlines();
     return parse_statement_internal();
   } catch (const std::exception& e) {
     error("Internal parser error in statement: " + std::string(e.what()));
@@ -266,6 +267,21 @@ std::string Parser::string_value_copy(const Token& token) const {
 std::unique_ptr<ast::Program> Parser::parse_program() {
   enter_recursion();
   auto program = std::make_unique<ast::Program>(get_current_position());
+  std::vector<std::unique_ptr<ast::Statement>> module_statements;
+  size_t module_initializer_index = 0;
+  auto flush_module_statements = [&]() {
+    if (module_statements.empty())
+      return;
+    auto initializer = std::make_unique<ast::FunctionDeclNode>(
+        ast::FunctionKind::FUNCTION,
+        "__module_init_" + std::to_string(module_initializer_index++),
+        program->position);
+    auto body = std::make_unique<ast::BlockStmtNode>(program->position);
+    body->statements = std::move(module_statements);
+    initializer->body = std::move(body);
+    program->declarations.push_back(std::move(initializer));
+    module_statements.clear();
+  };
 
   // Skip initial newlines
   skip_newlines();
@@ -277,7 +293,24 @@ std::unique_ptr<ast::Program> Parser::parse_program() {
     }
 
     try {
-      if (auto decl = parse_top_level_declaration()) {
+      const auto token = peek().type;
+      const bool starts_declaration =
+          token == TokenType::EXPORT || token == TokenType::IMPORT ||
+          token == TokenType::MODULE || token == TokenType::LET ||
+          token == TokenType::CONST || token == TokenType::VAR ||
+          token == TokenType::AUTO || token == TokenType::FUNCTION ||
+          token == TokenType::DEF || token == TokenType::EXTERN ||
+          token == TokenType::CLASS || token == TokenType::STRUCT ||
+          token == TokenType::INTERFACE || token == TokenType::ENUM ||
+          token == TokenType::TRAIT || token == TokenType::IMPL;
+      if (starts_declaration) {
+        flush_module_statements();
+        if (auto decl = parse_top_level_declaration())
+          program->declarations.push_back(std::move(decl));
+      } else if (is_statement_start(token)) {
+        if (auto stmt = parse_statement())
+          module_statements.push_back(std::move(stmt));
+      } else if (auto decl = parse_top_level_declaration()) {
         program->declarations.push_back(std::move(decl));
       }
     } catch (const std::exception& e) {
@@ -291,6 +324,8 @@ std::unique_ptr<ast::Program> Parser::parse_program() {
       advance();
     }
   }
+
+  flush_module_statements();
 
   exit_recursion();
   return program;
@@ -427,9 +462,7 @@ ast::DeclarationPtr Parser::parse_let_declaration() {
   auto decl = std::make_unique<ast::VariableDeclNode>(
       ast::VariableKind::LET, std::get<std::string>(name_token.value),
       let_token.position);
-  // Store mutability - using is_static field as a hack since there's no is_mutable field
-  // Actually VariableKind::LET is already mutable, mut just makes it explicit
-  (void)is_mutable;  // Suppress unused warning for now
+  decl->is_mutable = is_mutable;
 
   // Optional type annotation
   if (match(TokenType::COLON)) {
@@ -545,8 +578,8 @@ void Parser::skip_newlines() {
 }
 
 bool Parser::at_statement_boundary() const {
-  return check(TokenType::NEWLINE) || check(TokenType::SEMICOLON) ||
-         check(TokenType::EOF_TOKEN) || check(TokenType::RBRACE);
+  return is_at_end() || check(TokenType::NEWLINE) ||
+         check(TokenType::SEMICOLON) || check(TokenType::RBRACE);
 }
 
 // HELPER METHODS
@@ -593,6 +626,7 @@ bool Parser::is_statement_start(TokenType type) const {
     case TokenType::LOOP:
     case TokenType::MATCH:
     case TokenType::TRY:
+    case TokenType::UNSAFE:
     case TokenType::RETURN:
     case TokenType::BREAK:
     case TokenType::CONTINUE:
@@ -760,9 +794,10 @@ ast::ExpressionPtr Parser::parse_ternary() {
     consume(TokenType::COLON, "Expected ':' after ternary true expression");
     auto false_expr = parse_ternary();
 
+    const Position expr_position = expr->position;
     return std::make_unique<ast::TernaryNode>(
         std::move(expr), std::move(true_expr), std::move(false_expr),
-        expr->position);
+        expr_position);
   }
 
   return expr;
@@ -1010,9 +1045,10 @@ ast::ExpressionPtr Parser::parse_lambda() {
   } else {
     // Expression body
     auto expr = parse_expression_internal();
-    auto block = std::make_unique<ast::BlockStmtNode>(expr->position);
+    const Position expr_position = expr->position;
+    auto block = std::make_unique<ast::BlockStmtNode>(expr_position);
     block->statements.push_back(
-        std::make_unique<ast::ReturnStmtNode>(std::move(expr), expr->position));
+        std::make_unique<ast::ReturnStmtNode>(std::move(expr), expr_position));
     lambda->body = std::move(block);
   }
 
@@ -1146,7 +1182,13 @@ ast::StatementPtr Parser::parse_statement_internal() {
 
   ast::StatementPtr result = nullptr;
 
-  if (check(TokenType::IF)) {
+  if (check(TokenType::UNSAFE)) {
+    advance();
+    auto block = std::unique_ptr<ast::BlockStmtNode>(
+        static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
+    block->is_unsafe = true;
+    result = std::move(block);
+  } else if (check(TokenType::IF)) {
     result = parse_if_statement();
   } else if (check(TokenType::UNLESS)) {
     result = parse_unless_statement();
@@ -1219,8 +1261,9 @@ ast::StatementPtr Parser::parse_expression_statement() {
     consume(TokenType::SEMICOLON, "Expected ';' after expression");
   }
 
+  const Position expr_position = expr ? expr->position : get_current_position();
   return std::make_unique<ast::ExpressionStmtNode>(std::move(expr),
-                                                   expr->position);
+                                                   expr_position);
 }
 
 ast::StatementPtr Parser::parse_if_statement() {
@@ -1316,6 +1359,11 @@ ast::StatementPtr Parser::parse_for_statement() {
   }
 
   auto iterable = parse_expression_internal();
+  if (auto* range = dynamic_cast<ast::BinaryOpNode*>(iterable.get());
+      range && (range->op == ast::BinaryOperator::RANGE_INCLUSIVE ||
+                range->op == ast::BinaryOperator::RANGE_EXCLUSIVE)) {
+    loop_type = ast::ForLoopType::RANGE;
+  }
   auto body = std::unique_ptr<ast::BlockStmtNode>(
       static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
 
@@ -1691,6 +1739,16 @@ Parser::parse_parameter_list() {
 
   if (!check(TokenType::RPAREN)) {
     do {
+      if (match(TokenType::AMPERSAND)) {
+        match(TokenType::MUT);
+        Token receiver = consume(TokenType::SELF, "Expected 'self' after '&'");
+        auto param = std::make_unique<ast::ParameterNode>(
+            "self", receiver.position);
+        // Receiver type is supplied by the containing trait/impl and is
+        // resolved contextually by semantic analysis.
+        parameters.push_back(std::move(param));
+        continue;
+      }
       Token param_token =
           consume(TokenType::IDENTIFIER, "Expected parameter name");
       auto param = std::make_unique<ast::ParameterNode>(
@@ -2087,9 +2145,10 @@ ast::DeclarationPtr Parser::parse_function_declaration(bool is_extern) {
   } else if (match(TokenType::ASSIGN)) {
     // Expression body: function name() = expression
     auto expr = parse_expression_internal();
-    auto block = std::make_unique<ast::BlockStmtNode>(expr->position);
+    const Position expr_position = expr->position;
+    auto block = std::make_unique<ast::BlockStmtNode>(expr_position);
     block->statements.push_back(
-        std::make_unique<ast::ReturnStmtNode>(std::move(expr), expr->position));
+        std::make_unique<ast::ReturnStmtNode>(std::move(expr), expr_position));
     func_decl->body = std::move(block);
   } else {
     // Block body
@@ -2498,19 +2557,20 @@ ast::StatementPtr Parser::parse_match_statement() {
     consume(TokenType::FAT_ARROW, "Expected '=>' after match pattern");
 
     // Parse arm body
-    ast::StatementPtr body = nullptr;
+    std::unique_ptr<ast::BlockStmtNode> arm_body;
     if (check(TokenType::LBRACE)) {
-      body = parse_block_statement();
+      arm_body = std::unique_ptr<ast::BlockStmtNode>(
+          static_cast<ast::BlockStmtNode*>(parse_block_statement().release()));
     } else {
       // Expression statement
       auto expr = parse_expression_internal();
-      body = std::make_unique<ast::ExpressionStmtNode>(std::move(expr),
-                                                       expr->position);
+      const Position expr_pos = expr ? expr->position : get_current_position();
+      arm_body = std::make_unique<ast::BlockStmtNode>(expr_pos);
+      arm_body->statements.push_back(
+          std::make_unique<ast::ExpressionStmtNode>(std::move(expr), expr_pos));
     }
 
-    MatchArm arm(std::move(pattern),
-                 std::unique_ptr<ast::BlockStmtNode>(
-                     static_cast<ast::BlockStmtNode*>(body.release())));
+    MatchArm arm(std::move(pattern), std::move(arm_body));
 
     if (guard) {
       arm.guard = std::move(guard);
@@ -2597,6 +2657,16 @@ ast::TypeNodePtr Parser::parse_type_annotation() {
 
 ast::TypeNodePtr Parser::parse_primary_type() {
   RecursionGuard scope(*this);
+  if (match(TokenType::MULTIPLY)) {
+    Position pointer_pos = previous().position;
+    std::string qualifier;
+    if (match(TokenType::CONST)) qualifier = "const ";
+    else if (match(TokenType::MUT)) qualifier = "mut ";
+    auto pointee = parse_primary_type();
+    if (!pointee) return nullptr;
+    return std::make_unique<ast::SimpleTypeNode>(
+        "*" + qualifier + pointee->to_string(), pointer_pos, false);
+  }
   if (match(TokenType::AMPERSAND)) {
     Position ref_pos = previous().position;
     bool is_mut = false;
@@ -3399,9 +3469,21 @@ std::unique_ptr<ast::Declaration> Parser::parse_class_member() {
 }
 
 std::unique_ptr<ast::Declaration> Parser::parse_trait_item() {
-  // Minimal implementation: only parse function-like items for now.
+  // Trait methods are signatures: parse only their declaration, so the next
+  // method is not accidentally consumed as a missing method body.
   if (check(TokenType::FUNCTION) || check(TokenType::DEF)) {
-    return parse_function_declaration();
+    Token keyword = advance();
+    Token name = consume(TokenType::IDENTIFIER, "Expected method name");
+    auto method = std::make_unique<ast::FunctionDeclNode>(
+        keyword.type == TokenType::DEF ? ast::FunctionKind::DEF
+                                       : ast::FunctionKind::FUNCTION,
+        std::get<std::string>(name.value), keyword.position);
+    consume(TokenType::LPAREN, "Expected '(' after method name");
+    method->parameters = parse_parameter_list();
+    consume(TokenType::RPAREN, "Expected ')' after parameters");
+    if (match(TokenType::COLON) || match(TokenType::ARROW))
+      method->return_type = parse_type();
+    return method;
   }
   error("Expected trait item");
   return nullptr;

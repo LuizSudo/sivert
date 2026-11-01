@@ -420,6 +420,7 @@ class BlockStmtNode : public Statement {
  public:
   StatementPtrVec statements;
   bool creates_scope;
+  bool is_unsafe = false;
 
   BlockStmtNode(Position pos = Position{})
       : Statement(NodeType::BLOCK_STMT, pos), creates_scope(true) {}
@@ -434,6 +435,7 @@ class BlockStmtNode : public Statement {
   std::unique_ptr<ASTNode> clone() const override {
     auto cloned = std::make_unique<BlockStmtNode>(position);
     cloned->creates_scope = creates_scope;
+    cloned->is_unsafe = is_unsafe;
     for (const auto& stmt : statements) {
       cloned->statements.emplace_back(std::unique_ptr<Statement>(
           static_cast<Statement*>(stmt->clone().release())));

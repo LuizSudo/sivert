@@ -7,6 +7,7 @@ VariableDeclNode::VariableDeclNode(VariableKind k, std::string n, Position pos)
     : Declaration(NodeType::VARIABLE_DECL, pos),
       kind(k),
       name(std::move(n)),
+      is_mutable(k == VariableKind::VAR || k == VariableKind::AUTO),
       is_static(false),
       is_exported(false) {}
 
@@ -87,6 +88,7 @@ std::unique_ptr<ASTNode> VariableDeclNode::clone() const {
   }
 
   cloned->is_static = is_static;
+  cloned->is_mutable = is_mutable;
   cloned->is_exported = is_exported;
 
   // Clone decorators

@@ -37,7 +37,7 @@ inline std::string access_modifier_to_string(AccessModifier mod) {
 // ===== VARIABLE DECLARATIONS =====
 
 enum class VariableKind {
-  LET,    // mutable variable
+  LET,    // immutable binding unless explicitly marked `mut`
   CONST,  // immutable constant
   VAR,    // legacy var (function-scoped)
   AUTO    // auto-inferred type
@@ -49,6 +49,7 @@ class VariableDeclNode : public Declaration {
   std::string name;
   TypeNodePtr declared_type;
   ExpressionPtr initializer;
+  bool is_mutable{false};
   bool is_static;
   bool is_exported;
   std::vector<std::unique_ptr<DecoratorNode>> decorators;
