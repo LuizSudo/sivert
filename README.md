@@ -30,17 +30,23 @@
 ### In Development
 
 - Standard library (`stdlib/`)
-- Tests (unit + integration)
+- Broader language and runtime coverage
 - Developer tools (formatter, debugger, package manager)
 - Async/await runtime
 - JIT improvements
-- Full documentation
+- Standard library and toolchain polish
+
+The compiler is under active development. Some syntax and analyses are
+implemented but still have edge cases; see the [user guide](docs/USER_GUIDE.md)
+for supported workflows and known limitations, and the [API reference](docs/API_REFERENCE.md)
+for public interfaces.
 
 ## Requirements
 
-- **C++23** compatible compiler (MSVC 2019+, GCC 10+, Clang 11+)
+- **C++23** compatible compiler (GCC 13+, Clang 16+, or MSVC 2022+)
 - **CMake** 3.20+
-- **LLVM** 21+ (development headers required)
+- **LLVM** 21+ (development headers and `llvm-config` required; LLVM 23 is
+  also supported by the current source tree)
 - **Windows 10/11** (Linux/macOS supported, but may be less tested)
 
 ## Quick Start
@@ -126,8 +132,13 @@ set LLVM_DIR=C:\llvm\lib\cmake\llvm
 ## Build Options
 
 ```bash
+# Configure from the repository root (Linux/macOS)
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSIVERT_BUILD_TOOLS=ON -DSIVERT_BUILD_TESTS=ON
+cmake --build build --parallel 2
+
 # Enable tests
-cmake -DSIVERT_BUILD_TESTS=ON ..
+cmake -S . -B build -DSIVERT_BUILD_TESTS=ON
+ctest --test-dir build --output-on-failure
 
 # Build with sanitizers (development)
 cmake -DSIVERT_ENABLE_ASAN=ON -DSIVERT_ENABLE_UBSAN=ON ..
@@ -135,6 +146,13 @@ cmake -DSIVERT_ENABLE_ASAN=ON -DSIVERT_ENABLE_UBSAN=ON ..
 # Enable Link-Time Optimization
 cmake -DSIVERT_ENABLE_LTO=ON ..
 ```
+
+The experimental language server and standalone example executables are
+excluded from the default build. Enable examples with
+`-DSIVERT_BUILD_EXAMPLES=ON`. The formatter currently checks syntax and strips
+trailing whitespace; AST-driven formatting is not implemented yet. See
+[`docs/USER_GUIDE.md`](docs/USER_GUIDE.md) for language workflows, memory
+analysis behavior, and current limitations.
 
 ## Basic Usage
 
@@ -207,7 +225,7 @@ sivert/
 ├── include/            # Public headers
 ├── stdlib/             # Standard library (.sv files)
 ├── tests/              # Unit + integration tests
-├── tools/              # sivfmt, sivdb, sivpm
+├── tools/              # sivfmt, sivdb, sivpm (LSP is experimental)
 └── docs/               # Documentation
 ```
 

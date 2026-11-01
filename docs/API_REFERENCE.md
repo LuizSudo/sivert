@@ -58,66 +58,30 @@ sivert main.sv --check-only
 
 ### Programmatic API
 
+O header público principal é `<sivert/sivert.hpp>`. A interface de compilação
+é uma instância de `sivert::Compiler`; `CompilerOptions` configura a compilação
+e `CompilationResult` contém `success`, `diagnostics`, `output_path` e tempos e
+contagens básicos.
+
 ```cpp
-#include <sivert/compiler.hpp>
+#include <sivert/sivert.hpp>
+#include <iostream>
 
-namespace sivert {
+sivert::Compiler compiler;
+sivert::CompilerOptions options;
+options.output_file = "program";
+compiler.set_options(options);
 
-class Compiler {
-public:
-    // Configuration
-    struct Options {
-        std::string output_path = "a.out";
-        OptimizationLevel optimization = OptimizationLevel::O0;
-        OutputFormat format = OutputFormat::EXECUTABLE;
-        std::string target_triple;
-        bool verbose = false;
-        bool show_timings = false;
-        bool show_statistics = false;
-    };
-    
-    // Main compilation interface
-    static CompilationResult compile_file(const std::string& input_path, 
-                                         const Options& options = {});
-    
-    static CompilationResult compile_string(const std::string& source_code,
-                                           const Options& options = {});
-    
-    // Individual compilation phases
-    static LexResult tokenize(const std::string& source);
-    static ParseResult parse(const std::vector<Token>& tokens);
-    static SemanticResult analyze(const AST& ast);
-    static CodegenResult generate_code(const SemanticResult& semantic);
-};
-
-// Result types
-struct CompilationResult {
-    bool success;
-    std::vector<Diagnostic> diagnostics;
-    CompilationStatistics statistics;
-    std::string output_path;
-};
-
-struct CompilationStatistics {
-    std::chrono::milliseconds lexing_time;
-    std::chrono::milliseconds parsing_time;
-    std::chrono::milliseconds semantic_time;
-    std::chrono::milliseconds codegen_time;
-    std::chrono::milliseconds optimization_time;
-    std::chrono::milliseconds total_time;
-    
-    size_t tokens_count;
-    size_t ast_nodes_count;
-    size_t symbols_count;
-    size_t types_count;
-    size_t llvm_instructions_count;
-    
-    size_t peak_memory_usage;
-    size_t output_size;
-};
-
-} // namespace sivert
+const sivert::CompilationResult result = compiler.compile_file("main.sv");
+if (!result.success) {
+    for (const auto& diagnostic : result.diagnostics)
+        std::cerr << diagnostic.to_string() << '\n';
+}
 ```
+
+Também existem funções de conveniência `sivert::compile(...)` e
+`sivert::compile_string(...)`. A API ainda não oferece os métodos de fases e o
+tipo `CompilationStatistics` descritos em versões anteriores desta página.
 
 ## Language Server API
 

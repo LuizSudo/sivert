@@ -38,9 +38,19 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DSIVERT_BUILD_TOOLS=ON -DSIVERT_
 cmake --build build --config Release -j$(nproc)
 ```
 
-This produces the compiler `sivert` and the companion tools `sivlsp`,
-`sivfmt`, `sivpm`, and `sivdb` under `build/`. Optionally install them
-system-wide with:
+This produces the compiler `sivert` and the companion tools `sivfmt`, `sivpm`,
+and `sivdb` under `build/`. The language server is experimental and excluded
+from the default build because it still needs migration to the current AST API.
+Example executables are also excluded from the default build; opt in with
+`-DSIVERT_BUILD_EXAMPLES=ON` when working on code generation. The current
+formatter validates syntax and removes trailing whitespace, but does not yet
+apply the AST-based style transformations described in older documentation.
+Ownership, lifetime, and borrow checking are static analyses whose diagnostics
+are still evolving and do not cover every control-flow or unsafe-memory case.
+The `unsafe` block syntax is accepted, but its checks are limited; do not treat
+them as a complete safety guarantee. Validate raw-pointer and `transmute`
+invariants in the code that uses them.
+Optionally install the built tools system-wide with:
 
 ```bash
 cmake --install build
